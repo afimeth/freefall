@@ -160,6 +160,13 @@ pub fn pick_target_pid(windows: &[KwinWindow], app: &str) -> Result<u32, String>
     }
 }
 
+/// Which `WindowsRunner` match `open "App"` activates: the first window whose
+/// desktop file or resource class names the app (captions do not count: a
+/// document called "kcalc notes" in an editor is not KCalc).
+pub fn pick_activation<'a>(rows: &'a [(String, KwinWindow)], app: &str) -> Option<&'a str> {
+    rows.iter().find(|(_, w)| name_match(w, app) == Some(0)).map(|(id, _)| id.as_str())
+}
+
 /// Re-check of a Private-mode frame's source: the window must still exist,
 /// belong to the bound pid, and that pid must still have the bound start
 /// time. Anything else gives None, which makes the core FrameGuard stop.
@@ -234,6 +241,23 @@ pub fn windows_matching(query: &str) -> Result<Vec<KwinWindow>, String> {
         }
     }
     Ok(out)
+}
+
+/// Bring a running app's window forward (KWin's WindowsRunner "Activate
+/// running window"). Ok(false) when the app has no window.
+pub fn activate_app(app: &str) -> Result<bool, String> {
+    let conn = bus()?;
+    let mut rows = Vec::new();
+    for id in match_ids(&conn, app)? {
+        let Some(uuid) = uuid_from_match_id(&id) else { continue };
+        if let Some(w) = info(&conn, uuid)? {
+            rows.push((id, w));
+        }
+    }
+    let Some(id) = pick_activation(&rows, app) else { return Ok(false) };
+    conn.call_method(Some("org.kde.KWin"), "/WindowsRunner", Some("org.kde.krunner1"), "Run", &(id, ""))
+        .map_err(|e| format!("kwin: WindowsRunner.Run: {e}"))?;
+    Ok(true)
 }
 
 /// One window by uuid; Ok(None) when KWin no longer knows it.

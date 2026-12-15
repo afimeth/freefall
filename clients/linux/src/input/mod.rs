@@ -31,6 +31,19 @@ pub trait BackgroundPoster {
     fn post(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String>;
 }
 
+/// Is the bound target's window the active one? Drive input lands on
+/// whatever window is under the pointer or holds keyboard focus, while a
+/// Private-mode frame shows the target's window even when another app covers
+/// it. With a target bound, drive input is refused unless the target is in
+/// front (implemented through AT-SPI's STATE_ACTIVE, wired in lib.rs).
+pub trait FrontCheck {
+    fn is_front(&self, target: TargetBinding) -> Result<bool, String>;
+}
+
+/// The error a drive command gets while another window is in front.
+pub const NOT_IN_FRONT: &str =
+    "off_target_window: the target app is not the active window (another window would get this input); write open \"App\" to bring it forward";
+
 /// Which system-input backend drive mode uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveBackend {
@@ -95,6 +108,7 @@ pub struct LinuxInput {
     drive_name: &'static str,
     drive: Option<Box<dyn DriveSink>>,
     background: Option<Box<dyn BackgroundPoster>>,
+    front: Option<Box<dyn FrontCheck>>,
 }
 
 impl LinuxInput {
@@ -109,7 +123,7 @@ impl LinuxInput {
             }),
             _ => None,
         };
-        Ok(LinuxInput { mode: cfg.mode, drive_name: backend.name(), drive, background })
+        Ok(LinuxInput { mode: cfg.mode, drive_name: backend.name(), drive, background, front: None })
     }
 
     /// Build with a given drive sink (tests, or a sink the caller opened).
@@ -119,7 +133,13 @@ impl LinuxInput {
         drive: Option<Box<dyn DriveSink>>,
         background: Option<Box<dyn BackgroundPoster>>,
     ) -> Self {
-        LinuxInput { mode, drive_name: backend.name(), drive, background }
+        LinuxInput { mode, drive_name: backend.name(), drive, background, front: None }
+    }
+
+    /// Refuse drive input for a bound target that is not in front.
+    pub fn with_front_check(mut self, front: Box<dyn FrontCheck>) -> Self {
+        self.front = Some(front);
+        self
     }
 }
 
@@ -143,6 +163,11 @@ impl Input for LinuxInput {
                 poster.post(events, target)
             }
             Mode::Drive => {
+                if let (Some(t), Some(front)) = (target, self.front.as_ref())
+                    && !front.is_front(t)?
+                {
+                    return Err(NOT_IN_FRONT.into());
+                }
                 let sink = self.drive.as_mut().ok_or("bad_command: drive input is not open")?;
                 sink.send(events)?;
                 Ok("hid-events")

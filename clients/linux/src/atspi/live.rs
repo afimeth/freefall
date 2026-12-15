@@ -120,6 +120,9 @@ pub(crate) struct Shared {
     conn: Connection,
     geom: Rc<dyn WindowGeometry>,
     probe: Rc<dyn ProcessProbe>,
+    /// The field the last press/focus aimed at: Background `type` goes here
+    /// when the target's window is inactive and the toolkit reports no focus.
+    bg_field: Rc<std::cell::RefCell<Option<Obj>>>,
 }
 
 impl Shared {
@@ -169,12 +172,25 @@ impl Shared {
         bus::action(&self.conn, o).ok().and_then(|a| a.n_actions().ok()).is_some_and(|n| n > 0)
     }
 
+    fn is_focused(&self, o: &Obj) -> bool {
+        bus::accessible(&self.conn, o).ok().and_then(|a| a.get_state().ok()).is_some_and(|s| s.contains(State::Focused))
+    }
+
+    fn is_editable(&self, o: &Obj) -> bool {
+        bus::accessible(&self.conn, o).ok().and_then(|a| a.get_interfaces().ok()).is_some_and(|i| i.contains(Interface::EditableText))
+    }
+
     fn focus(&self, o: &Obj) -> Result<&'static str, String> {
-        match bus::component(&self.conn, o)?.grab_focus() {
-            Ok(true) => Ok("ax-focus"),
-            Ok(false) => Err("bad_command: the element refused focus".into()),
-            Err(e) => Err(format!("at-spi: GrabFocus: {e}")),
-        }
+        let granted = match bus::component(&self.conn, o)?.grab_focus() {
+            Ok(g) => g,
+            Err(e) => return Err(format!("at-spi: GrabFocus: {e}")),
+        };
+        // Qt refuses focus in an inactive window (Background mode's normal
+        // case) and answers false for a widget that already has it.
+        let editable = self.is_editable(o);
+        let remember = act::focus_outcome(granted, !granted && self.is_focused(o), editable)?;
+        *self.bg_field.borrow_mut() = remember.then(|| o.clone());
+        Ok("ax-focus")
     }
 
     /// Insert text; `force_caret` always inserts at the caret (Background typing).
@@ -268,6 +284,15 @@ impl Shared {
         Err("off_target_element".into())
     }
 
+    /// Is one of the target's toplevel windows the active window?
+    pub(crate) fn target_active(&self, target: TargetBinding) -> Result<bool, String> {
+        let app = self.app(target)?;
+        let tops = bus::accessible(&self.conn, &app)?.get_children().map_err(|e| format!("at-spi: children: {e}"))?;
+        Ok(tops.iter().filter_map(Obj::from_ref).any(|t| {
+            bus::accessible(&self.conn, &t).ok().and_then(|a| a.get_state().ok()).is_some_and(|s| s.contains(State::Active))
+        }))
+    }
+
     /// The focus widget: the deepest focused node (toolkits mark its
     /// ancestors focused too).
     fn focused(&self, target: TargetBinding) -> Option<(Obj, RawNode<Obj>)> {
@@ -279,10 +304,17 @@ impl Shared {
 
     pub(crate) fn insert_focused(&self, target: TargetBinding, text: &str) -> Result<&'static str, String> {
         self.app(target)?;
-        let (o, raw) = self.focused(target).ok_or("bad_command: no focused field in the target")?;
-        if !raw.editable && !raw.protected() {
-            return Err("bad_command: no focused field in the target".into());
+        let focused = self.focused(target).filter(|(_, raw)| raw.editable || raw.protected());
+        let remembered = self.bg_field.borrow().clone().and_then(|o| {
+            let raw = DbusSource { conn: &self.conn, root: o.clone() }.node(&o)?;
+            (raw.editable || raw.protected()).then_some((o, raw))
+        });
+        let (o, raw) = match act::type_into(focused.is_some(), remembered.is_some()) {
+            Some(act::TypeInto::Focused) => focused,
+            Some(act::TypeInto::Remembered) => remembered,
+            None => None,
         }
+        .ok_or("bad_command: no focused field in the target")?;
         // Protected text is refused here, by role.
         self.insert(&o, &raw, text, true)
     }
@@ -293,6 +325,17 @@ impl Shared {
             Some((o, raw)) if raw.actionable && self.has_action(&o) => self.press(&o),
             _ => Err("bad_command: key return needs drive mode on Linux (the focused element has no action)".into()),
         }
+    }
+}
+
+/// Whether the bound target's window is active (AT-SPI STATE_ACTIVE).
+pub struct AtspiFront {
+    shared: Shared,
+}
+
+impl AtspiFront {
+    pub fn is_active(&self, target: TargetBinding) -> Result<bool, String> {
+        self.shared.target_active(target)
     }
 }
 
@@ -307,7 +350,7 @@ pub struct AtspiBackend {
 /// off (`enable_a11y` turns it on).
 pub fn connect(geom: Box<dyn WindowGeometry>, probe: Box<dyn ProcessProbe>) -> Result<AtspiBackend, String> {
     let conn = bus::open()?;
-    Ok(AtspiBackend { shared: Shared { conn, geom: Rc::from(geom), probe: Rc::from(probe) }, last_map: None })
+    Ok(AtspiBackend { shared: Shared { conn, geom: Rc::from(geom), probe: Rc::from(probe), bg_field: Default::default() }, last_map: None })
 }
 
 impl AtspiBackend {
@@ -340,6 +383,11 @@ impl AtspiBackend {
     /// The Background-mode poster on the same connection.
     pub fn background(&self) -> AtspiBackground {
         AtspiBackground { shared: self.shared.clone() }
+    }
+
+    /// Drive mode's "is the target in front" check on the same connection.
+    pub fn front(&self) -> AtspiFront {
+        AtspiFront { shared: self.shared.clone() }
     }
 }
 

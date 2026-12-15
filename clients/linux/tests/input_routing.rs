@@ -9,7 +9,7 @@ use freefall_client_core::lines::Button;
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use freefall_linux::input::{BackgroundPoster, DriveBackend, DriveSink, LinuxInput, LinuxInputConfig};
+use freefall_linux::input::{BackgroundPoster, DriveBackend, DriveSink, FrontCheck, LinuxInput, LinuxInputConfig, NOT_IN_FRONT};
 
 #[derive(Default, Clone)]
 struct Log(Rc<RefCell<Vec<String>>>);
@@ -57,6 +57,29 @@ fn drive_goes_to_the_portal() {
     assert_eq!(got.len(), 6);
     assert!(got.iter().all(|l| l.starts_with("portal ")), "{got:?}");
     assert_eq!(input(Mode::Drive, DriveBackend::Uinput, &Log::default(), false).name(), "uinput");
+}
+
+struct Front(Rc<RefCell<bool>>);
+impl FrontCheck for Front {
+    fn is_front(&self, target: TargetBinding) -> Result<bool, String> {
+        assert_eq!(target, T);
+        Ok(*self.0.borrow())
+    }
+}
+
+#[test]
+fn drive_with_a_target_needs_it_in_front() {
+    let log = Log::default();
+    let front = Rc::new(RefCell::new(false));
+    let mut i = input(Mode::Drive, DriveBackend::Portal, &log, false).with_front_check(Box::new(Front(front.clone())));
+    // Another window is in front: nothing is posted.
+    assert_eq!(i.post(&click(), Mode::Drive, Some(T)), Err(NOT_IN_FRONT.to_string()));
+    assert!(log.0.borrow().is_empty());
+    // Full-screen drive (no target) is not limited to one app.
+    assert_eq!(i.post(&click(), Mode::Drive, None), Ok("hid-events"));
+    *front.borrow_mut() = true;
+    assert_eq!(i.post(&click(), Mode::Drive, Some(T)), Ok("hid-events"));
+    assert_eq!(log.0.borrow().len(), 6);
 }
 
 #[test]

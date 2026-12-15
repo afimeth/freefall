@@ -77,6 +77,36 @@ pub fn press_kind(role_name: &str, editable: bool, has_action: bool) -> Option<C
     }
 }
 
+/// After `GrabFocus` answered `granted`: is the focus step a success, and
+/// should the field be remembered as Background mode's typing target?
+/// A field in an inactive window (the normal Background case) refuses
+/// focus; it is still the field the planner aimed at, so `type` goes there.
+pub fn focus_outcome(granted: bool, already_focused: bool, editable: bool) -> Result<bool, String> {
+    match (granted || already_focused, editable) {
+        (true, e) => Ok(e),
+        (false, true) => Ok(true),
+        (false, false) => Err("bad_command: the element refused focus".into()),
+    }
+}
+
+/// Where Background `type` goes: the toolkit's focused field, else the
+/// field the last press/focus aimed at, else nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeInto {
+    Focused,
+    Remembered,
+}
+
+pub fn type_into(focused_editable: bool, remembered_editable: bool) -> Option<TypeInto> {
+    if focused_editable {
+        Some(TypeInto::Focused)
+    } else if remembered_editable {
+        Some(TypeInto::Remembered)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +149,22 @@ mod tests {
         assert_eq!(press_kind("text", true, true), Some(ClickKind::Press));
         assert_eq!(press_kind("label", false, false), None);
         assert_eq!(press_kind("push button", false, false), None);
+    }
+
+    #[test]
+    fn focus_in_an_inactive_window_remembers_the_field() {
+        assert_eq!(focus_outcome(true, false, true), Ok(true));
+        assert_eq!(focus_outcome(false, true, true), Ok(true));
+        assert_eq!(focus_outcome(false, false, true), Ok(true));
+        assert_eq!(focus_outcome(true, false, false), Ok(false));
+        assert!(focus_outcome(false, false, false).is_err());
+    }
+
+    #[test]
+    fn typing_prefers_the_toolkit_focus() {
+        assert_eq!(type_into(true, true), Some(TypeInto::Focused));
+        assert_eq!(type_into(false, true), Some(TypeInto::Remembered));
+        assert_eq!(type_into(false, false), None);
     }
 
     #[test]

@@ -119,3 +119,15 @@ fn owner_recheck() {
     let other = win(11, "org.kde.kate", "Kate");
     assert_eq!(kwin::owner_check(Some(&other), B, &|_| Some(5000)), None, "uuid now owned by another pid");
 }
+
+#[test]
+fn open_activates_the_app_window_not_a_caption_match() {
+    let rows = vec![
+        ("0_{a}".to_string(), win(10, "org.kde.kate", "kcalc notes — Kate")),
+        ("0_{b}".to_string(), win(20, "org.kde.kcalc", "KCalc")),
+    ];
+    assert_eq!(kwin::pick_activation(&rows, "KCalc"), Some("0_{b}"));
+    assert_eq!(kwin::pick_activation(&rows, "kate"), Some("0_{a}"));
+    assert_eq!(kwin::pick_activation(&rows[..1], "KCalc"), None);
+    assert_eq!(kwin::pick_activation(&[], "KCalc"), None);
+}

@@ -30,7 +30,7 @@ pub use background::AtspiBackground;
 #[cfg(target_os = "linux")]
 pub use bus::enable_a11y;
 #[cfg(target_os = "linux")]
-pub use live::{AtspiBackend, connect};
+pub use live::{AtspiBackend, AtspiFront, connect};
 
 /// Global logical rectangles `[x, y, w, h]` (KWin frame geometry, decorations
 /// included) of the target's visible top-level windows. The integrator

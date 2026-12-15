@@ -54,6 +54,28 @@ impl input::BackgroundPoster for AtspiBg {
     }
 }
 
+/// Drive mode's front check through AT-SPI.
+#[cfg(target_os = "linux")]
+struct AtspiFrontCheck(atspi::AtspiFront);
+#[cfg(target_os = "linux")]
+impl input::FrontCheck for AtspiFrontCheck {
+    fn is_front(&self, t: TargetBinding) -> Result<bool, String> {
+        self.0.is_active(t)
+    }
+}
+
+/// `open "App"`: bring a running app's window forward through KWin, else
+/// launch it from its desktop file.
+#[cfg(target_os = "linux")]
+pub fn open_or_activate(name: &str) -> Result<&'static str, String> {
+    if std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|p| p.eq_ignore_ascii_case("kde")))
+        && capture::kwin::activate_app(name).unwrap_or(false)
+    {
+        return Ok("noop");
+    }
+    input::launch::open_app(name)
+}
+
 /// Which drive backend `--input-backend` picks (portal unless "uinput").
 #[cfg(target_os = "linux")]
 pub fn drive_backend(mode: Mode, flag: Option<&str>) -> Result<Option<input::DriveBackend>, String> {
@@ -88,10 +110,11 @@ pub fn real_setup(args: &runner::Args) -> Result<runner::RealSetup, String> {
     let input = input::LinuxInput::new(
         input::LinuxInputConfig { mode: args.mode, drive, token_dir, interactive: args.interactive_approval },
         Some(Box::new(AtspiBg(ax.background()))),
-    )?;
+    )?
+    .with_front_check(Box::new(AtspiFrontCheck(ax.front())));
     Ok(RealSetup {
         screen_names: cap.screen_names(),
-        launcher: Some(input::launch::open_app),
+        launcher: Some(open_or_activate),
         binding,
         backends: Backends { capture: Box::new(cap), ax: Box::new(ax), input: Box::new(input), probe: Box::new(proc::ProcProbe) },
     })
