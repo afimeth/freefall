@@ -461,6 +461,7 @@ dependencies = [
  "futures-lite",
  "jpeg-encoder",
  "pipewire",
+ "serde_json",
  "zbus",
 ]
 
