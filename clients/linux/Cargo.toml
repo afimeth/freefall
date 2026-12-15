@@ -14,9 +14,10 @@ path = "src/main.rs"
 [dependencies]
 freefall-client-core.workspace = true
 
-# The Linux backends add, pinned exactly, under [target.'cfg(target_os = "linux")'.dependencies]:
-# x11rb (X11, XComposite, XTest), zbus (AT-SPI and the xdg-desktop-portal over D-Bus),
-# and a PipeWire binding for the ScreenCast stream.
+# Linux backends (versions pinned exactly in the workspace): zbus for D-Bus
+# (portals, KWin, AT-SPI), ashpd for the ScreenCast/RemoteDesktop portals,
+# pipewire for the stream, atspi for accessibility, jpeg-encoder for frames,
+# libc for uinput. X11 has no backend yet (clear error).
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus.workspace = true

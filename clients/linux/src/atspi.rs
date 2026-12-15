@@ -1,19 +1,54 @@
-//! AT-SPI accessibles to the core's normalized nodes. Pure: the real backend
-//! walks the target application's accessible tree over D-Bus (only the
-//! application whose pid is the bound target) and hands the fields here.
+//! AT-SPI accessibility for the bound target application.
+//!
+//! The pure parts compile and are tested on any OS: [`role`], [`Accessible`]
+//! and [`to_ax`] normalize nodes; [`coords`] places window-relative extents in
+//! frame pixels; [`tree`] filters the registry down to the target and walks it
+//! with caps; [`act`] picks actions; [`background`] maps planned events to
+//! accessibility actions.
+//!
+//! The live backend (Linux only) talks to the a11y bus with zbus: [`connect`]
+//! returns an [`AtspiBackend`] implementing the core `Accessibility` trait,
+//! and [`AtspiBackend::background`] gives the Background-mode poster. Only the
+//! application whose D-Bus connection pid and /proc start time match the
+//! `TargetBinding` is ever walked; other applications are neither walked,
+//! kept nor logged.
 
 use freefall_client_core::privacy::{AxNode, TargetBinding};
+
+pub mod act;
+pub mod background;
+pub mod coords;
+pub mod tree;
+
+#[cfg(target_os = "linux")]
+pub mod bus;
+#[cfg(target_os = "linux")]
+mod live;
+
+#[cfg(target_os = "linux")]
+pub use background::AtspiBackground;
+#[cfg(target_os = "linux")]
+pub use bus::enable_a11y;
+#[cfg(target_os = "linux")]
+pub use live::{AtspiBackend, connect};
+
+/// Global logical rectangles `[x, y, w, h]` (KWin frame geometry, decorations
+/// included) of the target's visible top-level windows. The integrator
+/// implements it with the capture package's KWin window list.
+pub trait WindowGeometry {
+    fn target_windows(&self, target: TargetBinding) -> Vec<[f64; 4]>;
+}
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
 /// value is true for protected text, which is never listed.
 pub fn role(name: &str) -> (&'static str, bool) {
     match name {
         "password text" => ("field", true),
-        "push button" | "toggle button" | "button" => ("button", false),
+        "push button" | "toggle button" | "button" | "button menu" | "push button menu" => ("button", false),
         "text" | "entry" | "editbar" | "terminal" => ("field", false),
         "link" => ("link", false),
         "page tab" => ("tab", false),
-        "menu item" | "check menu item" | "radio menu item" => ("menuitem", false),
+        "menu item" | "check menu item" | "radio menu item" | "menu" | "tearoff menu item" => ("menuitem", false),
         "table cell" => ("cell", false),
         "list item" | "table row" | "tree item" => ("row", false),
         "check box" => ("checkbox", false),
@@ -66,6 +101,13 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
 mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
+
+    #[test]
+    fn menu_buttons_and_menus_are_listed() {
+        assert_eq!(role("button menu"), ("button", false));
+        assert_eq!(role("menu"), ("menuitem", false));
+        assert_eq!(role("popup menu"), ("group", false));
+    }
 
     #[test]
     fn protected_text_is_never_listed() {

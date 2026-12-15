@@ -1,0 +1,107 @@
+//! Which AT-SPI calls an element action becomes. Pure; the live backend
+//! issues the calls.
+
+/// Action names Press prefers, in order.
+const PRESS_NAMES: [&str; 5] = ["click", "press", "activate", "toggle", "jump"];
+
+/// The index for `Action.DoAction`: the first action (by priority of
+/// [`PRESS_NAMES`], case-insensitive) the element offers, else 0.
+pub fn pick_action(names: &[String]) -> usize {
+    PRESS_NAMES
+        .iter()
+        .find_map(|want| names.iter().position(|n| n.trim().eq_ignore_ascii_case(want)))
+        .unwrap_or(0)
+}
+
+/// How an Insert reaches the element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertVia {
+    /// `EditableText.InsertText` at the caret → `ax-insert`.
+    InsertAtCaret,
+    /// `EditableText.SetTextContents` on an empty field → `ax-value`.
+    SetContents,
+}
+
+/// Refuses protected and non-editable elements; empty fields get their
+/// contents set, others an insert at the caret.
+pub fn insert_via(protected: bool, editable: bool, char_count: i32) -> Result<InsertVia, String> {
+    if protected {
+        return Err("bad_command: element is protected text".into());
+    }
+    if !editable {
+        return Err("bad_command: element is not editable".into());
+    }
+    Ok(if char_count <= 0 { InsertVia::SetContents } else { InsertVia::InsertAtCaret })
+}
+
+pub fn via(i: InsertVia) -> &'static str {
+    match i {
+        InsertVia::InsertAtCaret => "ax-insert",
+        InsertVia::SetContents => "ax-value",
+    }
+}
+
+/// What a Background-mode click does to the element found at the point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickKind {
+    /// A control: its preferred action → `ax-press`.
+    Press,
+    /// A text field: focus it → `ax-focus` (a click into a field focuses it).
+    Focus,
+}
+
+/// Controls a click presses, by normalized role; text fields are focused;
+/// anything else (panels, fillers, labels) is passed through to its parent.
+pub fn click_kind(role_name: &str, editable: bool) -> Option<ClickKind> {
+    let (role, protected) = super::role(role_name);
+    match role {
+        "field" => Some(ClickKind::Focus),
+        _ if protected => Some(ClickKind::Focus),
+        "button" | "link" | "tab" | "menuitem" | "checkbox" | "radio" | "combobox" | "row" | "cell" | "slider" => {
+            Some(ClickKind::Press)
+        }
+        _ if editable => Some(ClickKind::Focus),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn pick_action_priorities() {
+        assert_eq!(pick_action(&s(&["showMenu", "Press", "SetFocus"])), 1);
+        assert_eq!(pick_action(&s(&["toggle", "click"])), 1);
+        assert_eq!(pick_action(&s(&["jump", "activate"])), 1);
+        assert_eq!(pick_action(&s(&["jump", "toggle"])), 1);
+        assert_eq!(pick_action(&s(&["expand or contract", "jump"])), 1);
+        assert_eq!(pick_action(&s(&["showMenu", "SetFocus"])), 0);
+        assert_eq!(pick_action(&[]), 0);
+    }
+
+    #[test]
+    fn clicks_press_controls_and_focus_fields() {
+        assert_eq!(click_kind("push button", false), Some(ClickKind::Press));
+        assert_eq!(click_kind("check box", false), Some(ClickKind::Press));
+        assert_eq!(click_kind("menu item", false), Some(ClickKind::Press));
+        assert_eq!(click_kind("text", true), Some(ClickKind::Focus));
+        assert_eq!(click_kind("password text", true), Some(ClickKind::Focus));
+        assert_eq!(click_kind("document text", true), Some(ClickKind::Focus));
+        assert_eq!(click_kind("filler", false), None);
+        assert_eq!(click_kind("panel", false), None);
+        assert_eq!(click_kind("label", false), None);
+    }
+
+    #[test]
+    fn insert_refuses_protected_and_non_editable() {
+        assert_eq!(insert_via(true, true, 0), Err("bad_command: element is protected text".into()));
+        assert_eq!(insert_via(false, false, 3), Err("bad_command: element is not editable".into()));
+        assert_eq!(insert_via(false, true, 0).map(via), Ok("ax-value"));
+        assert_eq!(insert_via(false, true, 12).map(via), Ok("ax-insert"));
+    }
+}
