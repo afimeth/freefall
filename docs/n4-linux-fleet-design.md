@@ -140,8 +140,8 @@ and needs no `Send` bound.
 - Each `process` callback copies the newest buffer into a `Mutex<Option<RawFrame>>`
   slot: stride, format, size, a monotonic timestamp, and the SPA crop/damage meta when
   present. The callback does nothing else.
-- `grab()` takes the latest slot and fails with `capture_stale` if it is older than
-  2 s. KWin sends no buffers while nothing changes, so the first `grab()` after `open`
+- `grab()` takes the latest slot and fails with `capture_ended` (the stream ended) if
+  it is older than 2 s. KWin sends no buffers while nothing changes, so the first `grab()` after `open`
   waits up to 1 s for a first buffer and then reuses the last one. "Stale" therefore
   means the stream died, not that the screen is idle. Track stream state through the
   PipeWire `state_changed` callback.

@@ -12,12 +12,14 @@
 //!   line is a request, and the loop runs until it is stopped.
 //! - Reconnects on close or error with back-off 1, 2, 4, 8, 16, 30 s (±20 %),
 //!   reset after 60 s connected; a new session each time. HTTP 401 is not
-//!   retried: [`AUTH_REJECTED`], and the runner exits with code 3.
+//!   retried: [`AUTH_REJECTED`], and the runner exits with code 3. Neither is
+//!   a capture that ended for good ([`CAPTURE_ENDED`]): the loop stops.
 
 use std::io::BufRead;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::backend::CAPTURE_ENDED;
 use crate::protocol::{BrainEvent, MACHINE_HEADER, AUTH_HEADER};
 use crate::runner::{Args, RealSetup, client_config, config_path, default_machine, read_token};
 use crate::session::{Client, FleetJoin};
@@ -129,6 +131,7 @@ pub fn run_fleet(client_name: &str, a: &Args, setup: RealSetup) -> Result<(), St
         backends = Some(c.into_backends());
         match r {
             Ok(Ended::Finished) => return Ok(()),
+            Err(e) if is_fatal(&e) => return Err(e),
             Err(e) => {
                 if connected.elapsed() >= RESET_AFTER {
                     attempt = 0;
@@ -140,6 +143,11 @@ pub fn run_fleet(client_name: &str, a: &Args, setup: RealSetup) -> Result<(), St
             }
         }
     }
+}
+
+/// A session error that a reconnect cannot fix (the capture is gone).
+pub fn is_fatal(e: &str) -> bool {
+    e.starts_with(CAPTURE_ENDED)
 }
 
 /// One connected session. Err when the connection ends.
@@ -209,6 +217,13 @@ fn from(machine: &Option<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ended_capture_stops_the_loop_a_lost_connection_does_not() {
+        assert!(is_fatal("capture_ended: the screen stream ended (unconnected)"));
+        assert!(!is_fatal("connection closed"));
+        assert!(!is_fatal("capture_stale: no frame from the screen stream yet"));
+    }
 
     #[test]
     fn backoff_doubles_to_thirty_seconds_with_twenty_percent_jitter() {

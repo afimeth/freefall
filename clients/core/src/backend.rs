@@ -16,6 +16,13 @@ pub struct Frame {
     pub owner: Option<TargetBinding>,
 }
 
+/// Prefix of a `Capture::grab` error that reconnecting cannot fix: the
+/// capture session itself is gone (the user stopped sharing, the output went
+/// away, the compositor restarted). A fleet client stops on it instead of
+/// reconnecting with a dead capture forever; its service manager restarts it
+/// and the capture opens again (with the stored approval, or asking for one).
+pub const CAPTURE_ENDED: &str = "capture_ended";
+
 pub trait Capture {
     fn displays(&self) -> Vec<DisplayInfo>;
     /// `[x, y, w, h]` of a display in global points.

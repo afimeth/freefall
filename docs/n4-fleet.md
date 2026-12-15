@@ -83,6 +83,9 @@ freefall-linux --fleet --machine monster --brain ws://100.92.190.20:8767/v1/sess
 The client keeps running: it reconnects with back-off (1, 2, 4 ... 30 s) when the
 brain restarts, and sends no frames until the brain picks this machine for a task.
 If the brain rejects the token it stops with exit code 3 and doesn't retry.
+If the screen stream itself ends (you stopped sharing in the tray, the output went
+away) it stops with exit code 1 (`capture_ended`) instead of reconnecting with a dead
+capture; run it under a service manager that restarts it to reopen the capture.
 
 ### 3. On the brain host itself
 

@@ -17,6 +17,8 @@ use pw::spa;
 use pw::spa::param::video::VideoFormat;
 use pw::spa::pod::Pod;
 
+use freefall_client_core::backend::CAPTURE_ENDED;
+
 use super::encode::{BYTES_PER_PIXEL, PixelFormat, RawFrame};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,8 +81,8 @@ impl Slot {
 
     /// The latest frame. Waits up to `first_wait` when none arrived yet (KWin
     /// sends no buffers while nothing changes, so a later grab reuses the last
-    /// one). Fails with `capture_stale` when the stream ended and the last
-    /// frame is older than `stale_after`.
+    /// one). Fails with [`CAPTURE_ENDED`] when the stream ended and the last
+    /// frame is older than `stale_after` (the stream never comes back).
     pub fn latest(&self, first_wait: Duration, stale_after: Duration) -> Result<RawFrame, String> {
         let deadline = Instant::now() + first_wait;
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -98,7 +100,7 @@ impl Slot {
         match (&s.latest, ended) {
             (Some(f), None) => Ok(f.clone()),
             (Some(f), Some(_)) if f.at.elapsed() <= stale_after => Ok(f.clone()),
-            (_, Some(why)) => Err(format!("capture_stale: the screen stream ended ({why})")),
+            (_, Some(why)) => Err(format!("{CAPTURE_ENDED}: the screen stream ended ({why})")),
             (None, None) => Err(match &s.skipped {
                 Some(t) => format!("capture_stale: no usable frame yet (buffers of type {t})"),
                 None => "capture_stale: no frame from the screen stream yet".to_string(),
@@ -327,4 +329,27 @@ fn run(
     drop(listeners);
     drop(streams);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame() -> RawFrame {
+        RawFrame { width: 1, height: 1, stride: 4, format: PixelFormat::BGRx, data: vec![0; 4], at: Instant::now() - Duration::from_millis(50) }
+    }
+
+    #[test]
+    fn an_ended_stream_is_capture_ended_once_its_last_frame_is_old() {
+        let slot = Slot::new();
+        assert!(slot.latest(Duration::ZERO, Duration::from_secs(2)).unwrap_err().starts_with("capture_stale: no frame"));
+        slot.update(|s| s.latest = Some(frame()));
+        assert!(slot.latest(Duration::ZERO, Duration::from_secs(2)).is_ok());
+        slot.update(|s| s.status = StreamStatus::Ended("unconnected".into()));
+        // Just ended: the last frame is still fresh enough.
+        assert!(slot.latest(Duration::ZERO, Duration::from_secs(2)).is_ok());
+        let e = slot.latest(Duration::ZERO, Duration::from_millis(10)).unwrap_err();
+        assert_eq!(e, "capture_ended: the screen stream ended (unconnected)");
+        assert!(freefall_client_core::fleet::is_fatal(&e));
+    }
 }
