@@ -1,0 +1,21 @@
+# Freefall Android fleet client: one process on msi joins the fleet once per
+# Android device over adb. Config: ~/.config/freefall/android.toml (mode 0600)
+# and one fleet token file per device; see docs/n4-fleet-usage.md.
+# Not enabled by the build packages: enabling it is a deploy step.
+[Unit]
+Description=Freefall Android fleet client (one machine per device)
+After=freefall-brain.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# requests=false on every device: stdin cannot be shared between machines.
+StandardInput=null
+ExecStart=%h/.local/bin/freefall-android
+# 2 = bad config/flags, 3 = the brain rejected a token: retrying won't help.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2 3
+
+[Install]
+WantedBy=default.target

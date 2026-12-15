@@ -18,6 +18,13 @@ _LINUX_SHORTCUTS = """- To launch or switch to an app, write open "App Name" (it
 - Use ctrl+c and ctrl+v for the clipboard. Delete removes the next character, backspace the previous one.
 - Use app menus by keyboard: press the item's shortcut (ctrl+o, ctrl+s, ctrl+q). Never use destructive shell commands."""
 
+_ANDROID_SHORTCUTS = """- This is a touch device: click X Y is a tap, drag X1 Y1 X2 Y2 is a swipe, and scroll X Y DX DY scrolls.
+- press escape is Back and press home is Home.
+- There are no ctrl or cmd keyboard shortcuts on this device.
+- To launch an app, write open "App Name".
+- Prefer element actions from the turn's list: press #N and type #N "text" are more reliable than guessing coordinates.
+- The target app android-NAME is the whole device, not one app: screens and other apps on the phone are all part of it."""
+
 _TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
@@ -56,15 +63,26 @@ _MAC_PROMPT = _TEMPLATE.format(os_name="macOS", modifier="cmd", shortcuts=_MAC_S
 _WINDOWS_PROMPT = _TEMPLATE.format(os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS)
 _LINUX_PROMPT = _TEMPLATE.format(os_name="Linux", modifier="ctrl", shortcuts=_LINUX_SHORTCUTS)
 
+_ANDROID_TEMPLATE = (
+    _TEMPLATE.replace("operates a {os_name} computer", "operates an Android touch device")
+    .replace("press {modifier}+l", "press escape")
+    .replace(", press {modifier}+shift+t", "")
+)
+_ANDROID_PROMPT = _ANDROID_TEMPLATE.format(
+    os_name="Android", modifier="ctrl", shortcuts=_ANDROID_SHORTCUTS
+)
+
 
 def client_os(client: object) -> str:
     """The OS a session.create `client` name runs on: "linux", "windows",
-    "mac", or "" when unknown (the brain host's OS is used then)."""
+    "mac", "android", or "" when unknown (the brain host's OS is used then)."""
     name = client.lower() if isinstance(client, str) else ""
     if name.startswith("freefall-linux"):
         return "linux"
     if name.startswith("freefall-windows"):
         return "windows"
+    if name.startswith("freefall-android"):
+        return "android"
     if name.startswith("freefall.app"):
         return "mac"
     return ""
@@ -72,7 +90,7 @@ def client_os(client: object) -> str:
 
 def _platform_prompt(os: str = "") -> str:
     os = os or ("windows" if sys.platform == "win32" else "linux" if sys.platform.startswith("linux") else "mac")
-    return {"windows": _WINDOWS_PROMPT, "linux": _LINUX_PROMPT}.get(os, _MAC_PROMPT)
+    return {"windows": _WINDOWS_PROMPT, "linux": _LINUX_PROMPT, "android": _ANDROID_PROMPT}.get(os, _MAC_PROMPT)
 
 
 SYSTEM_PROMPT = _platform_prompt()

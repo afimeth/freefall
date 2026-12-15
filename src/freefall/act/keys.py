@@ -35,7 +35,7 @@ ALIASES: dict[str, str] = {
     "ctrl": "control", "ctl": "control", "⌃": "control",
     "⇧": "shift",
     "enter": "return", "ret": "return", "↩": "return",
-    "esc": "escape",
+    "esc": "escape", "back": "escape",
     "backspace": "delete", "bksp": "delete", "del": "forwarddelete",
     "pgup": "pageup", "pgdn": "pagedown", "page_up": "pageup", "page_down": "pagedown",
     "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down",

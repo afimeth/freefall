@@ -123,7 +123,7 @@ pub fn node_at(roots: &[UiNode], x: i32, y: i32) -> Option<&UiNode> {
         let [x1, y1, x2, y2] = n.bounds;
         x >= x1 && x <= x2 && y >= y1 && y <= y2
     }
-    fn walk<'a>(n: &'a UiNode, x: i32, y: i32) -> Option<&'a UiNode> {
+    fn walk(n: &UiNode, x: i32, y: i32) -> Option<&UiNode> {
         // A malformed dump can put a child outside its parent; search children
         // first so the deepest containing node still wins.
         for c in &n.children {

@@ -142,6 +142,56 @@ restart the brain.
   model's commands, timings and safety verdicts, but no screenshots.
 - Models: `journalctl --user -u n4-modeld -f`
 
+## Android devices
+
+One process on msi, `~/.local/bin/freefall-android` (unit
+`freefall-android.service`), joins the fleet once per Android device and drives
+each through adb. Each device is its own fleet machine, so `on oppo, open
+settings` routes to the Oppo and "which screen?" lists `oppo:phone`,
+`tab:tablet` and `mediabox:tv`.
+
+- Build and install on msi:
+  ```
+  cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-android
+  install -m 755 clients/target/release/freefall-android ~/.local/bin/freefall-android
+  cp scripts/n4/systemd/freefall-android.service ~/.config/systemd/user/
+  ```
+- Config: `~/.config/freefall/android.toml` (mode 0600). It has an `[android]`
+  section (brain URL, adb path, scrcpy server/version, `max_edge`,
+  `jpeg_quality`, `gone_after_s`) and one `[device.NAME]` section per device
+  with `serial`, `screen`, `mode` (`dry-run` or `drive`), `policy`
+  (`playground`, `harmless`, `nav-only` or `observe`), `token_file`, optional
+  `open_allow`, `reconnect_hook`, `compose_guard_px`,
+  `extra_compose_packages`, `extra_deny_labels`, and `enabled = false` to skip
+  a device.
+- Tokens: one per device, `freefall fleet token NAME > ~/.config/freefall/fleet-token-NAME`
+  (mode 0600), with the hash in msi's `[fleet.tokens]`. Adding a token needs a
+  brain restart (monster reconnects on its own). A `mode = "drive"` device also
+  needs `[client] allow_headless_drive = true` in `~/.config/freefall/client.toml`
+  (mode 0600).
+- Policies are the real input limit: `observe` sends nothing, `nav-only` allows
+  HOME/BACK only on the launcher with nothing playing, `harmless` allows only
+  HOME/BACK and opening packages in `open_allow`, and `playground` allows all
+  input subject to keyguard, compose-area, deny-label and fresh-capture checks.
+  A `mode = "drive"` device with `policy = "observe"` is refused as pointless.
+- Start and check:
+  ```
+  systemctl --user enable --now freefall-android
+  freefall-android --check                  # table: adb state, policy, mode, one screencap
+  freefall-android --only oppo --check
+  ```
+  `--check` sends no input and does not join the fleet. Use `--only NAME,NAME`
+  to run a subset; `--config PATH` overrides the config path.
+- Each device binds to the stand-in app `android-NAME`, which is the whole
+  device screen. If a device reboots its binding changes and the supervisor
+  restarts that device's session; if adb is offline for `gone_after_s` the
+  machine leaves the roster and returns when adb is back.
+- Exit codes: 0 on SIGTERM/SIGINT, 2 on a config error, 3 when every device
+  stopped on a rejected token, 1 on any other all-devices-stopped failure.
+- Logs: `journalctl --user -u freefall-android -f`. Stop with
+  `systemctl --user stop freefall-android`; the client stops its scrcpy servers
+  and removes its adb forwards before exiting.
+
 ## Known limits
 
 - n4-modeld keeps either `vision` or `brain` loaded on msi's GPU, not both. When
