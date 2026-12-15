@@ -10,6 +10,7 @@ its screen with the brain and acts on it. Reference: `docs/n4-fleet.md`.
 | msi | `freefall-brain.service` | enabled, running | plans only, never touches the screen |
 | msi | `freefall-client.service` | installed, **off** | you start it |
 | monster | `freefall-client.service` | enabled, running | dry-run |
+| msi | `freefall-android.service` | enabled, running | dry-run for oppo, tab, mediabox (oppo may be switched to drive) |
 
 - Brain: `~/Projects/freefall-n4/.venv/bin/freefall serve`. It listens on
   `127.0.0.1:8765` for msi's own client and on `100.92.190.20:8767` (tailnet only,
@@ -190,6 +191,25 @@ settings` routes to the Oppo and "which screen?" lists `oppo:phone`,
 - Exit codes: 0 on SIGTERM/SIGINT, 2 on a config/CLI error or when every device
   stopped on a config/policy refusal, 3 when every device stopped on a rejected
   token, 1 on any other all-devices-stopped failure.
+- Deployed state (2026-12-15): all three devices run `mode = "dry-run"`.
+  `~/.config/freefall/client.toml` has `allow_headless_drive = true`, so the
+  Oppo (policy `playground`) can act after you set its `mode = "drive"` in
+  `android.toml` and run `systemctl --user restart freefall-android`. The tab
+  stays `harmless` and the mediabox stays `observe`.
+- Talk to a device from any connected client: `freefall-say "on oppo, open
+  settings"` (on monster, or on msi while `freefall-client` runs). Name the
+  device: `on oppo, ...`, `on tab, ...`, `on mediabox, ...`, `oppo'da ...`.
+  With no name, "Which screen?" lists them (up to 6 options).
+- `open "App"` resolves the label or package (Turkish aliases such as
+  `Ayarlar` included) and starts it with `cmd package resolve-activity` /
+  `am start`; a request that is only "open X" runs instantly with no model
+  turn. In dry-run it reports `ok` and starts nothing.
+- Safety, enforced on the device side: a fresh focus read and a fresh capture
+  before every tap; taps compared against every frame grabbed since the last
+  batch; Enter, confirm and focus-moving keys refused in chat/compose apps and
+  in the notification shade; taps refused in the bottom `compose_guard_px`
+  (300) of compose screens; deny labels (send, call, buy, pay, install,
+  sign out, remove account, delete, reset and their Turkish forms).
 - The Oppo is currently on adb over USB as serial `495b5c9e` (`adb devices -l`
   shows `CPH1931 usb:1-8`); set `serial = "495b5c9e"` in `android.toml`, or use
   its TCP address `100.95.129.85:5555` once wireless adb is re-enabled
@@ -207,3 +227,14 @@ settings` routes to the Oppo and "which screen?" lists `oppo:phone`,
   (`max_turns`), and it sometimes clicks by coordinates in background mode, where
   clicks are refused.
 - The "Which screen?" question is English only.
+- Android: an instant `open` takes about 5 s on the Oppo (open plus its
+  safety checks); each model turn takes 7-15 s. Capture is `screencap | gzip
+  -1` over adb (about 1-2 s a frame); a `uiautomator dump` takes 2-4 s, so the
+  UI tree can lag a fast-changing screen. scrcpy is used only for input, is
+  started on demand, and stops after 5 idle minutes.
+- Android: on the 9B model, multi-step tasks (calculator arithmetic) often
+  end in `max_turns` even when the result is on screen.
+- Android: taps inside a focusable PopupWindow (overflow menus, spinners) are
+  refused as "unknown focus"; in adb-input fallback a double tap probably lands
+  as two single taps.
+- Mediabox: video players (SmartTube) can show as a black frame to screencap.
