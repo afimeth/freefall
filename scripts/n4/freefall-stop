@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# On the brain host: stop the task running on MACHINE (default: every
+# connected machine) through the brain's owner-only control socket.
+#   freefall-stop            # all machines
+#   freefall-stop monster
+set -euo pipefail
+exec python3 -I - "${FREEFALL_PORT:-8765}" "$@" <<'PY'
+import json, socket, sys
+from pathlib import Path
+
+port, wanted = sys.argv[1], sys.argv[2:]
+path = Path.home() / ".freefall" / f"control-{port}.sock"
+
+def call(req):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(10)
+        s.connect(str(path))
+        s.sendall(json.dumps(req).encode() + b"\n")
+        return json.loads(s.makefile().readline())
+
+try:
+    members = call({"op": "fleet_list"}).get("value", {}).get("members", [])
+except OSError as exc:
+    sys.exit(f"brain not reachable at {path}: {exc.strerror or exc}")
+code = 0
+for m in wanted or members:
+    r = call({"op": "stop", "machine": m})
+    print(f"{m}: {'stopped' if 'value' in r else r.get('error', r)}")
+    code |= "value" not in r
+if not (wanted or members):
+    print("no machine connected")
+sys.exit(code)
+PY

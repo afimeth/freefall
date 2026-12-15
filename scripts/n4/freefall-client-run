@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Run the Linux fleet client with a request pipe as its stdin, so a client
+# under systemd still takes typed requests: `freefall-say "on monster, ..."`.
+# Arguments go to freefall-linux after --fleet. See docs/n4-fleet-usage.md.
+set -euo pipefail
+dir="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/freefall"
+pipe="$dir/requests"
+umask 077
+mkdir -p "$dir"
+chmod 700 "$dir"
+if [ ! -p "$pipe" ]; then
+    rm -f "$pipe"
+    mkfifo -m 600 "$pipe"
+fi
+# Read-write open: it neither blocks waiting for a writer nor sees EOF when
+# one closes, so the client keeps reading for as long as it runs.
+exec "${FREEFALL_LINUX:-$HOME/.local/bin/freefall-linux}" --fleet "$@" <>"$pipe"

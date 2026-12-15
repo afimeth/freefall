@@ -5,6 +5,7 @@ request on any of them; the brain works out which screen it is for, runs it
 there, and reports back where you are. When it can't tell, it asks
 "Which screen?".
 
+Daily use on msi and monster (units, `freefall-say`, `freefall-stop`): `docs/n4-fleet-usage.md`.
 Design and rationale: `docs/n4-linux-fleet-design.md` (part B). Protocol details:
 `protocol/README.md`.
 

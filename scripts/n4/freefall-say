@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Send one request (or an answer to "Which screen?") to this machine's
+# running fleet client, then show its output for a while.
+#   freefall-say "on monster, open Kate and type hello"
+#   FREEFALL_SAY_WAIT=0 freefall-say monster      # send only, don't follow
+set -euo pipefail
+[ $# -gt 0 ] || { echo "usage: freefall-say TEXT" >&2; exit 2; }
+pipe="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/freefall/requests"
+if ! systemctl --user is-active --quiet freefall-client.service || [ ! -p "$pipe" ]; then
+    echo "freefall-client is not running here: systemctl --user start freefall-client" >&2
+    exit 1
+fi
+since=$(date '+%Y-%m-%d %H:%M:%S')
+timeout 3 bash -c 'printf "%s\n" "$1" > "$2"' _ "$*" "$pipe" || { echo "could not write to $pipe" >&2; exit 1; }
+wait_s="${FREEFALL_SAY_WAIT:-30}"
+if [ "$wait_s" != 0 ]; then
+    timeout "$wait_s" journalctl --user -u freefall-client.service -o cat -f --since "$since" || true
+fi

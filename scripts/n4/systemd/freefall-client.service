@@ -1,0 +1,24 @@
+# Freefall Linux fleet client: captures this screen and acts on it in the
+# mode given below: dry-run by default (plans only). Background mode with
+# --private APP types into that one app through AT-SPI without
+# moving the pointer. Drive mode is not used here.
+# Per machine: `systemctl --user edit freefall-client` and set
+#   Environment="FREEFALL_CLIENT_ARGS=--machine NAME --brain URL --mode dry-run"
+# (docs/n4-fleet-usage.md in the freefall-n4 repo).
+[Unit]
+Description=Freefall fleet client (this screen)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment="FREEFALL_CLIENT_ARGS=--mode dry-run"
+ExecStart=/bin/sh -c 'exec "$HOME/.local/bin/freefall-client-run" $FREEFALL_CLIENT_ARGS'
+# 2 = bad flags or setup, 3 = the brain rejected the token: retrying won't help.
+# 1 (e.g. capture_ended) restarts and reopens the screen share.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2 3
+
+[Install]
+WantedBy=graphical-session.target

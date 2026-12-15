@@ -1,0 +1,154 @@
+# Freefall fleet: daily use
+
+One brain on msi plans for every machine. Each machine runs a client that shares
+its screen with the brain and acts on it. Reference: `docs/n4-fleet.md`.
+
+## What runs where
+
+| Machine | Unit | State | Mode |
+|---|---|---|---|
+| msi | `freefall-brain.service` | enabled, running | plans only, never touches the screen |
+| msi | `freefall-client.service` | installed, **off** | you start it |
+| monster | `freefall-client.service` | enabled, running | dry-run |
+
+- Brain: `~/Projects/freefall-n4/.venv/bin/freefall serve`. It listens on
+  `127.0.0.1:8765` for msi's own client and on `100.92.190.20:8767` (tailnet only,
+  token required) for the other machines.
+- Models: n4-modeld at `http://127.0.0.1:8795/v1`, `vision` for the planner and the
+  safety checks, thinking off. No cloud keys.
+- Config: `~/.config/freefall/config.toml` (0600). It holds only the sha256 of each
+  machine's token.
+- Client: `~/.local/bin/freefall-linux`, started by `~/.local/bin/freefall-client-run`.
+  Flags for each machine are in
+  `~/.config/systemd/user/freefall-client.service.d/machine.conf`.
+
+## Modes
+
+- **dry-run** (the default): the client plans and reports and touches nothing.
+- **background**: the client acts inside one app through AT-SPI and never moves the
+  pointer. It needs `--private APP`, and that app must be running when the client
+  starts. Without a bound app, every action is refused with `no_target_app`.
+- **drive**: real pointer and keys. Only for a test machine; see `docs/n4-fleet.md`.
+
+To change a machine's mode, edit its flags and restart the client:
+
+```
+systemctl --user edit freefall-client
+#   [Service]
+#   Environment="FREEFALL_CLIENT_ARGS=--machine msi --mode background --private kate --interactive-approval"
+systemctl --user restart freefall-client
+```
+
+## Use msi too
+
+```
+systemctl --user start freefall-client     # until you stop it or log out
+systemctl --user enable freefall-client    # optional: start it at every login
+```
+
+The first start shows KDE's screen-share dialog. Pick the screen (in Private mode,
+the app's window). The approval is saved in `~/.local/state/freefall`.
+
+For one session bound to an app, run the client in a terminal instead and type
+requests into it. Stop the unit first, because only one client can be called `msi`:
+
+```
+freefall-linux --fleet --machine msi --mode background --private kate --interactive-approval
+```
+
+## Talk to it
+
+The Linux client takes **text only**. It has no microphone or push-to-talk yet;
+voice is a feature of the macOS app.
+
+- If the client runs as a unit, send requests from any terminal on that machine:
+  ```
+  freefall-say "on monster, open Kate"
+  ```
+  It prints the client's replies for 30 s (`FREEFALL_SAY_WAIT=0` sends only).
+- If the client runs in a terminal, type a line and press Enter.
+
+## Which screen
+
+- Name the machine and the request goes there:
+  - `on monster, ...`, `... on monster`, `monster: ...`
+  - `monster'da ...`
+  - `on monster screen 2, ...`
+  - `laptop` is an alias for msi.
+- If you name no machine and only one screen is connected, it runs there.
+- If you name no machine and several screens are connected, the brain asks
+  "Which screen: monster (eDP-1) or msi (eDP-1)?". Answer with the same command:
+  `freefall-say monster`, or `here`, `first`, `ikinci`. With no answer in 45 s,
+  the request is dropped.
+- A machine you name that is not connected gets "monster is not connected".
+- Check what is connected (on msi):
+  ```
+  ~/Projects/freefall-n4/.venv/bin/freefall fleet list
+  ```
+
+## Add a machine
+
+1. On msi, make a token. It is printed once, and only its hash is stored:
+   ```
+   ~/Projects/freefall-n4/.venv/bin/freefall fleet token NAME > /tmp/NAME.token
+   ```
+   Then restart the brain: `systemctl --user restart freefall-brain`.
+2. Copy the token over, then delete the local copy:
+   ```
+   ssh NAME 'umask 077; mkdir -p ~/.config/freefall; cat > ~/.config/freefall/fleet-token' < /tmp/NAME.token
+   shred -u /tmp/NAME.token
+   ```
+3. Copy the client files to the machine:
+   - `clients/target/release/freefall-linux`, built with
+     `cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-linux`
+   - `scripts/n4/freefall-client-run` and `scripts/n4/freefall-say`
+
+   Put all three in `~/.local/bin` there.
+4. Put `scripts/n4/systemd/freefall-client.service` in `~/.config/systemd/user/`, then:
+   ```
+   systemctl --user edit freefall-client
+   #   [Service]
+   #   Environment="FREEFALL_CLIENT_ARGS=--machine NAME --brain ws://100.92.190.20:8767/v1/session --mode dry-run --interactive-approval"
+   systemctl --user enable --now freefall-client
+   ```
+   Approve the screen-share dialog once on that machine. After that, drop
+   `--interactive-approval` if nobody will be at it.
+
+To revoke a machine, delete its line under `[fleet.tokens]` in msi's config and
+restart the brain.
+
+## Stop
+
+- **One task, from msi:** `freefall-stop` (every machine) or `freefall-stop monster`.
+- **A machine:** `systemctl --user stop freefall-client` on that machine. The task
+  there ends with `fleet_target_left`.
+- **Everything:**
+  ```
+  systemctl --user stop freefall-client freefall-brain             # msi
+  ssh monster 'systemctl --user stop freefall-client'
+  ```
+  While the brain is down, monster's client keeps retrying every 30 s and does
+  nothing else.
+- **Esc twice:** not available on Linux yet. Wayland doesn't let the client see
+  keys meant for other apps, and the Meta+Esc stop shortcut
+  (`clients/linux/src/input/escape.rs`) is not wired into the client. Use
+  `freefall-stop` or stop the unit.
+
+## Logs
+
+- Brain: `journalctl --user -u freefall-brain -f`
+- Client (on each machine): `journalctl --user -u freefall-client -f`
+- One JSONL per client session: `~/.freefall/runs/` on msi. It holds turns, the
+  model's commands, timings and safety verdicts, but no screenshots.
+- Models: `journalctl --user -u n4-modeld -f`
+
+## Known limits
+
+- n4-modeld keeps either `vision` or `brain` loaded on msi's GPU, not both. When
+  another agent (for example opencode on monster) uses `brain`, each Freefall
+  turn can wait 15–45 s while `vision` loads again, and safety checks fall back
+  to the local rules after 2.5 s.
+- The 9B vision model often repeats a correct action until it runs out of turns
+  (`max_turns`), and it sometimes clicks by coordinates in background mode, where
+  clicks are refused.
+- The "Which screen?" question is English only.

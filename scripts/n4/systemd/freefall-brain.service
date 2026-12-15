@@ -1,0 +1,24 @@
+# Freefall brain: plans and serves fleet clients. It never captures or
+# touches this machine's screen; only clients do. Config:
+# ~/.config/freefall/config.toml ([fleet] listen = the tailnet address).
+[Unit]
+Description=Freefall brain (fleet, plans only)
+Documentation=file://%h/Projects/freefall-n4/docs/n4-fleet-usage.md
+After=n4-modeld.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.freefall
+# n4-modeld needs no key; the OpenAI-compatible provider wants a non-empty one.
+Environment=OPENAI_COMPATIBLE_API_KEY=local
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=/usr/bin/mkdir -p %h/.freefall
+ExecStart=%h/Projects/freefall-n4/.venv/bin/freefall serve
+# The tailnet address may not exist yet at login: retry.
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
