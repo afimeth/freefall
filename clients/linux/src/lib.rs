@@ -18,6 +18,8 @@
 //! binary runs with `--fake` until they are.
 
 pub mod atspi;
+#[cfg(target_os = "linux")]
+pub mod capture;
 pub mod display;
 pub mod proc;
 

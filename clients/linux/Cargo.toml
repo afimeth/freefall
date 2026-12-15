@@ -17,3 +17,10 @@ freefall-client-core.workspace = true
 # The Linux backends add, pinned exactly, under [target.'cfg(target_os = "linux")'.dependencies]:
 # x11rb (X11, XComposite, XTest), zbus (AT-SPI and the xdg-desktop-portal over D-Bus),
 # and a PipeWire binding for the ScreenCast stream.
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+ashpd.workspace = true
+pipewire.workspace = true
+futures-lite.workspace = true
+jpeg-encoder.workspace = true
