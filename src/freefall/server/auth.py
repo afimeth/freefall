@@ -191,12 +191,32 @@ def claim_allowed(grant: Grant | None, machine: str, cfg) -> str | None:
     return None
 
 
+class RedactAuthorization(logging.Filter):
+    """websockets logs every request header at DEBUG ("< %s: %s"), the
+    Authorization header (the fleet token) included. Replace its value."""
+
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 2 and str(args[0]).strip().lower() == "authorization":
+            record.args = (args[0], "<redacted>")
+        return True
+
+
+def redact_server_log(logger=None):
+    """Install RedactAuthorization on the websockets server logger (once)."""
+    logger = logger or logging.getLogger("websockets.server")
+    if not any(isinstance(f, RedactAuthorization) for f in logger.filters):
+        logger.addFilter(RedactAuthorization())
+    return logger
+
+
 class Authenticator:
     """process_request hooks for the two listeners, sharing one rate limit."""
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.limiter = RateLimit()
+        redact_server_log()  # tokens never reach a log, even with DEBUG logging on
 
     def _hook(self, fleet_listener):
         def process_request(connection, request):

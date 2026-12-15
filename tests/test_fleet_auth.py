@@ -220,3 +220,21 @@ def test_tailnet_ranges():
     assert auth.is_tailnet("100.92.190.20") and auth.is_tailnet("100.114.221.34")
     assert not auth.is_tailnet("100.128.0.1") and not auth.is_tailnet("192.168.1.1")
     assert auth.is_tailnet("fd7a:115c:a1e0::5") and not auth.is_tailnet("fd00::1")
+
+
+def test_token_never_reaches_the_websockets_debug_log(caplog):
+    """websockets logs request headers at DEBUG; the Authorization value is redacted."""
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="websockets.server")
+
+    async def go():
+        hub = Hub(cfg())
+        async with await listener(hub, True) as server:
+            port = server.sockets[0].getsockname()[1]
+            assert await attempt(port, bearer(TOKEN_BETA, "beta"), "beta") == "created"
+            assert await attempt(port, bearer("d" * 64, "beta"), "beta") == ("http", 401)
+    run(go())
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "< Authorization: <redacted>" in text, "the header lines were not logged at all"
+    assert TOKEN_BETA not in text and "d" * 64 not in text
