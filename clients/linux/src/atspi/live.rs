@@ -209,7 +209,11 @@ impl Shared {
         let i = tree::find_element(&walk, &rects, el, target).ok_or("stale_target")?;
         let n = &walk.nodes[i];
         match action {
-            AxAction::Press => self.press(&n.id),
+            AxAction::Press => match act::press_kind(&n.raw.role_name, n.raw.editable, self.has_action(&n.id)) {
+                Some(ClickKind::Focus) => self.focus(&n.id),
+                Some(ClickKind::Press) => self.press(&n.id),
+                None => Err("bad_command: element has no action".into()),
+            },
             AxAction::Focus => self.focus(&n.id),
             AxAction::Insert(text) => self.insert(&n.id, &n.raw, text, false),
         }

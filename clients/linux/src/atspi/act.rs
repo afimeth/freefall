@@ -65,6 +65,18 @@ pub fn click_kind(role_name: &str, editable: bool) -> Option<ClickKind> {
     }
 }
 
+/// What `press #N` does: a control with an action runs it; a text field
+/// (no action of its own) is focused, as the planner prompt promises
+/// ("on a text field it focuses it"); anything else is refused.
+pub fn press_kind(role_name: &str, editable: bool, has_action: bool) -> Option<ClickKind> {
+    match click_kind(role_name, editable) {
+        Some(ClickKind::Focus) if !has_action => Some(ClickKind::Focus),
+        _ if has_action => Some(ClickKind::Press),
+        Some(ClickKind::Focus) => Some(ClickKind::Focus),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +107,18 @@ mod tests {
         assert_eq!(click_kind("filler", false), None);
         assert_eq!(click_kind("panel", false), None);
         assert_eq!(click_kind("label", false), None);
+    }
+
+    #[test]
+    fn press_on_a_field_focuses_it() {
+        assert_eq!(press_kind("text", true, false), Some(ClickKind::Focus));
+        assert_eq!(press_kind("document text", true, false), Some(ClickKind::Focus));
+        assert_eq!(press_kind("password text", false, false), Some(ClickKind::Focus));
+        assert_eq!(press_kind("push button", false, true), Some(ClickKind::Press));
+        // A field with its own action (a combo box entry) keeps the action.
+        assert_eq!(press_kind("text", true, true), Some(ClickKind::Press));
+        assert_eq!(press_kind("label", false, false), None);
+        assert_eq!(press_kind("push button", false, false), None);
     }
 
     #[test]
