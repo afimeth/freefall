@@ -1,5 +1,5 @@
-//! `AndroidCapture`: v1 capture over `adb exec-out screencap -p` (design
-//! section 4).
+//! `AndroidCapture`: capture over `adb exec-out "screencap | gzip -1"` (raw
+//! framebuffer compressed on the device; design section 4).
 //!
 //! Each grab decodes the PNG, box-downscales to `max_edge`, encodes JPEG at
 //! `jpeg_quality`, and records `size`, the 1/8 grayscale thumbnail,
@@ -12,6 +12,7 @@
 //! changed boot id, is `capture_ended` and the supervisor rebuilds the
 //! device.
 
+use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,10 @@ use crate::device::{Device, FrameMap, Thumb};
 use crate::image;
 
 pub const SCREENCAP_TIMEOUT: Duration = Duration::from_secs(6);
+/// Raw screencap piped through gzip on the device: the framebuffer is
+/// compressed before the tailnet transfer, unlike PNG which is already
+/// deflated (3.7 MB over ~4.8 s versus ~2 s gzipped raw on the tab).
+pub const SCREENCAP_COMMAND: &str = "screencap | gzip -1";
 pub const DISPLAY_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DISPLAY_ID: u32 = 1;
 
@@ -121,8 +126,8 @@ impl Capture for AndroidCapture {
             return Err(format!("capture_stale: no display {display}"));
         }
         self.check_boot()?;
-        let png = screencap(&self.dev, self.gone_after)?;
-        let img = image::decode_png(&png).map_err(|e| format!("capture_stale: bad screencap ({e})"))?;
+        let bytes = screencap(&self.dev, self.gone_after)?;
+        let img = decode_screencap(&bytes)?;
         let (dw, dh) = (img.width, img.height);
         if !region_matches(plan.region, [0.0, 0.0, dw as f64, dh as f64]) {
             // Record the new geometry right away so the next displays() and
@@ -154,14 +159,36 @@ impl Capture for AndroidCapture {
 /// when a refusal needs it.
 pub fn fresh_thumb(dev: &Device) -> Result<Thumb, String> {
     let gone_after = Duration::from_secs(dev.cfg.gone_after_s);
-    let png = screencap(dev, gone_after)?;
-    let img = image::decode_png(&png).map_err(|e| format!("capture_stale: bad screencap ({e})"))?;
+    let bytes = screencap(dev, gone_after)?;
+    let img = decode_screencap(&bytes)?;
     Ok(image::thumb(&img))
 }
 
-/// Run `screencap -p` and apply the offline/gone tracking to `Shared`.
+/// Decode gzip-compressed raw screencap output, accepting a plain PNG or raw
+/// screencap too (tests and older server output).
+fn decode_screencap(bytes: &[u8]) -> Result<image::Image, String> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(bytes)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("capture_stale: bad screencap (gzip: {e})"))?;
+        return decode_payload(&raw);
+    }
+    decode_payload(bytes)
+}
+
+fn decode_payload(bytes: &[u8]) -> Result<image::Image, String> {
+    let decoded = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        image::decode_png(bytes)
+    } else {
+        image::decode_raw_screencap(bytes)
+    };
+    decoded.map_err(|e| format!("capture_stale: bad screencap ({e})"))
+}
+
+/// Run `screencap | gzip -1` and apply the offline/gone tracking to `Shared`.
 fn screencap(dev: &Device, gone_after: Duration) -> Result<Vec<u8>, String> {
-    match dev.adb.exec_out("screencap -p", SCREENCAP_TIMEOUT) {
+    match dev.adb.exec_out(SCREENCAP_COMMAND, SCREENCAP_TIMEOUT) {
         Ok(bytes) => {
             dev.shared.lock().unwrap_or_else(|e| e.into_inner()).offline_since = None;
             if bytes.is_empty() {

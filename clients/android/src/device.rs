@@ -195,7 +195,9 @@ pub fn stand_in_binding(serial: &str, boot_id: &str) -> TargetBinding {
 }
 
 /// A 64-bit hash of (focus, thumbnail quantised to 16 levels), for cache
-/// validity. The same screen at the same focus gives the same value.
+/// validity. The same screen at the same focus gives the same value. The
+/// top 3% of the screen (the status bar, where a live clock or network-rate
+/// indicator ticks) is excluded so it does not invalidate every tree dump.
 pub fn fingerprint(focus: &str, thumb: &Thumb) -> u64 {
     let mut h = FNV_OFFSET_64;
     let mut feed = |bytes: &[u8]| {
@@ -207,8 +209,16 @@ pub fn fingerprint(focus: &str, thumb: &Thumb) -> u64 {
     feed(focus.as_bytes());
     feed(&thumb.w.to_le_bytes());
     feed(&thumb.h.to_le_bytes());
-    for &p in &thumb.px {
-        feed(&[p >> 4]);
+    let skip_rows = ((thumb.h as usize) * 3).div_ceil(100).min((thumb.h as usize).saturating_sub(1));
+    let w = thumb.w as usize;
+    for y in skip_rows..thumb.h as usize {
+        let start = y * w;
+        let end = start + w;
+        if let Some(row) = thumb.px.get(start..end) {
+            for &p in row {
+                feed(&[p >> 4]);
+            }
+        }
     }
     h
 }
@@ -319,6 +329,20 @@ mod tests {
         assert_eq!(node_at(&roots, 110, 110).unwrap().text, "other");
         assert_eq!(node_at(&roots, 80, 80).unwrap().text, "root");
         assert!(node_at(&roots, 300, 300).is_none());
+    }
+
+    #[test]
+    fn fingerprint_ignores_the_top_status_bar_strip() {
+        let base = thumb(10, 100, vec![100; 1000]);
+        let mut status_bar = base.clone();
+        // The top 3% is three rows (y = 0, 1, 2); a ticking KB/s indicator
+        // there must not invalidate the cached tree.
+        status_bar.px[0] = 255;
+        status_bar.px[29] = 0;
+        assert_eq!(fingerprint("app/.Main", &base), fingerprint("app/.Main", &status_bar));
+        let mut body = base.clone();
+        body.px[30] = 255; // first row below the strip
+        assert_ne!(fingerprint("app/.Main", &base), fingerprint("app/.Main", &body));
     }
 
     #[test]

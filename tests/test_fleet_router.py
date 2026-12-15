@@ -376,3 +376,25 @@ def test_racing_requests_cannot_move_a_running_task_to_another_screen():
         monster.job.cancel()
         await asyncio.gather(monster.job, return_exceptions=True)
     run(go())
+
+
+def test_ask_question_lists_five_screens_without_another_one():
+    async def go():
+        fl = Fleet(config(), decider=StubDecider(), focus_grace_s=0)
+        oppo = await member(
+            fl,
+            "oppo",
+            screens=(
+                (1, "a", 1080, 2400),
+                (2, "b", 1080, 2400),
+                (3, "c", 1080, 2400),
+                (4, "d", 1080, 2400),
+                (5, "tab", 2560, 1600),
+            ),
+        )
+        ask = Ask("open Settings", [(oppo, d) for d in range(1, 6)])
+        q = fl.router.question(ask)
+        assert "oppo (tab)" in q and "another one" not in q
+        assert "oppo (d)" in q
+
+    run(go())

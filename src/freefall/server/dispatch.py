@@ -205,6 +205,11 @@ class SessionBrain(Brain):
         error = timing.extra.get("error")
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
+            # A missing/ambiguous app name is model-recoverable: the failed
+            # line is already in the next turn's feedback, so let the model
+            # retry with another name instead of stopping the whole task.
+            if error == "app_not_found" or str(error).startswith("ambiguous_app:"):
+                return
             self.interrupt("command rejected")
             # Refused by the client before anything ran, and the next frame
             # tells the planner what to do: replan instead of stopping.

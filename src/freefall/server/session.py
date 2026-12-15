@@ -34,6 +34,14 @@ MIRRORED = frozenset({"say", "computer.label.updated", "task.updated", "error"})
 MACHINE_RE = re.compile(MACHINE_PATTERN)
 
 
+FRESH_FRAME_BASE_S = 5.0
+FRESH_FRAME_SCALE = 2.5
+
+
+class FreshFrameTimeout(ValueError):
+    """No frame newer than fresh_after arrived before the scaled deadline."""
+
+
 class NoModel:
     """The planner stand-in for instant commands: they never call a model."""
 
@@ -539,10 +547,22 @@ class Session:
         self.job = asyncio.create_task(self.plan(b, t))
         return self.describe(t)
 
+    def fresh_timeout(self) -> float:
+        """Seconds to wait for a frame newer than fresh_after. The base is
+        5 s, scaled to 2.5x the session's observed frame interval so a slow
+        Android capture (about 5 s per tab frame) is not cut off."""
+        base = float(getattr(self.cfg, "fresh_frame_timeout_s", FRESH_FRAME_BASE_S))
+        frames = self.ring.latest(2)
+        if len(frames) == 2:
+            interval = frames[1].t - frames[0].t
+            if interval > 0 and math.isfinite(interval):
+                base = max(base, interval * FRESH_FRAME_SCALE)
+        return base
+
     async def fresh(self):
         if self.fresh_after is not None:
-            if not await self.ring.wait_for(lambda f: f.t > self.fresh_after, 5):
-                raise ValueError("waiting for a fresh frame")
+            if not await self.ring.wait_for(lambda f: f.t > self.fresh_after, self.fresh_timeout()):
+                raise FreshFrameTimeout("waiting for a fresh frame")
             self.fresh_after = None
 
     async def plan(self, b, t):
@@ -569,6 +589,10 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             await self.emit("error", code="timeout", message=message)
+        except FreshFrameTimeout as exc:
+            self.stopped.add(t.id)
+            self.tasks.note(str(exc), t.id)
+            await self.emit("error", code="task", message=str(exc))
         except Exception:
             self.stopped.add(t.id)
             await self.emit("error", code="task", message="Task failed")
@@ -634,6 +658,10 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             await self.emit("error", code="timeout", message=message)
+        except FreshFrameTimeout as exc:
+            self.stopped.add(t.id)
+            self.tasks.note(str(exc), t.id)
+            await self.emit("error", code="task", message=str(exc))
         except Exception:
             self.stopped.add(t.id)
             await self.emit("error", code="task", message="Task failed")

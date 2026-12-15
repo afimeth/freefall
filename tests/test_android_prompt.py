@@ -24,6 +24,8 @@ def test_android_prompt_describes_touch_controls_and_the_whole_device():
     assert 'open "App Name"' in text
     assert "press #N" in text
     assert 'type #N "text"' in text
+    assert "frame pixels" in text
+    assert "Never use a 0-1000 grid and never rescale" in text
     assert "no ctrl or cmd" in text
     assert "android-<machine> is the whole device" in text
     assert "press ctrl+l" not in text
@@ -71,3 +73,47 @@ def test_session_create_records_client_os_android():
     os_name, emitted = asyncio.run(run())
     assert os_name == "android"
     assert "session.created" in emitted
+
+
+def test_android_prompt_uses_the_grid_note_only_when_the_provider_writes_on_the_grid():
+    pixels = system_prompt(os="android")
+    grid = system_prompt("norm1000", os="android")
+    assert "frame pixels" in pixels and "never rescale" in pixels
+    assert "0-1000 grid over the attached screenshot" in grid
+    assert "never rescale" not in grid
+
+
+def test_portrait_android_line_on_the_grid_is_rescaled_instead_of_rejected():
+    import asyncio
+
+    from freefall.act.executor import Executor
+    from freefall.act.quartz import DryRunBackend
+    from freefall.brain import Brain, BrainConfig
+    from freefall.capture.ring import FrameRing
+    from freefall.clock import SessionClock
+    from freefall.decide.fake import FakeDecider
+    from freefall.providers.fake import FakeProvider
+    from freefall.safety.gate import SafetyGate
+    from freefall.safety.killswitch import KillSwitch
+    from freefall.types import Frame
+
+    clock = SessionClock()
+    ring = FrameRing()
+    ring.push(Frame(b"\xff\xd8jpeg", 706, 1568, clock.now()))
+    provider = FakeProvider(script=["click 832 605\n", 'done "ok"\n'], chunk=5)
+    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    ks = KillSwitch()
+    brain = Brain(
+        provider=provider,
+        decider=decider,
+        ring=ring,
+        executor=Executor(DryRunBackend(), clock, ks),
+        gate=SafetyGate(decider),
+        clock=clock,
+        killswitch=ks,
+        config=BrainConfig(max_turns=2, client_os="android"),
+        printer=lambda m: None,
+    )
+    result = asyncio.run(brain.run("tap the key"))
+    assert result.status == "done"
+    assert result.timings[0].command == "click 587 948 left"

@@ -18,3 +18,4 @@ jpeg-encoder.workspace = true
 libc.workspace = true
 png.workspace = true
 roxmltree.workspace = true
+flate2 = "=1.1.11"

@@ -18,12 +18,17 @@ _LINUX_SHORTCUTS = """- To launch or switch to an app, write open "App Name" (it
 - Use ctrl+c and ctrl+v for the clipboard. Delete removes the next character, backspace the previous one.
 - Use app menus by keyboard: press the item's shortcut (ctrl+o, ctrl+s, ctrl+q). Never use destructive shell commands."""
 
+_ANDROID_COORD_NOTE = (
+    "- Coordinates are frame pixels: use the attached screenshot's own width and height "
+    "(shown in the context), origin top-left. Never use a 0-1000 grid and never rescale."
+)
 _ANDROID_SHORTCUTS = """- This is a touch device: click X Y is a tap, drag X1 Y1 X2 Y2 is a swipe, and scroll X Y DX DY scrolls.
 - press escape is Back and press home is Home.
 - There are no ctrl or cmd keyboard shortcuts on this device.
 - To launch an app, write open "App Name".
 - Prefer element actions from the turn's list: press #N and type #N "text" are more reliable than guessing coordinates.
-- The target app android-<machine> is the whole device, not one app: screens and other apps on the phone are all part of it."""
+- The target app android-<machine> is the whole device, not one app: screens and other apps on the phone are all part of it.
+""" + _ANDROID_COORD_NOTE
 
 _TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
 
@@ -168,6 +173,10 @@ def system_prompt(space: str = "pixels", *, pointer: bool = False, elements: boo
     prompt = GUIDE_PROMPT if guide else _platform_prompt(os)
     if space == "norm1000":
         prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
+        prompt = prompt.replace(
+            _ANDROID_COORD_NOTE,
+            "- Write every X Y on the 0-1000 grid over the attached screenshot; convert your reading to the grid.",
+        )
         if guide:
             prompt = prompt.replace("radius R around X Y", "radius R (on the grid) around X Y")
     if guide:

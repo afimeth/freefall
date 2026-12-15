@@ -14,9 +14,9 @@ struct Alias {
 }
 
 const ALIASES: &[Alias] = &[
-    Alias { names: &["settings"], packages: &["com.android.settings"] },
+    Alias { names: &["settings", "ayarlar"], packages: &["com.android.settings"] },
     Alias {
-        names: &["calculator"],
+        names: &["calculator", "hesap makinesi"],
         packages: &[
             "com.google.android.calculator",
             "com.android.calculator2",
@@ -26,17 +26,17 @@ const ALIASES: &[Alias] = &[
         ],
     },
     Alias {
-        names: &["clock"],
+        names: &["clock", "saat"],
         packages: &["com.google.android.deskclock", "com.android.deskclock", "com.coloros.alarmclock"],
     },
-    Alias { names: &["notes"], packages: &["com.coloros.note", "com.google.android.keep"] },
+    Alias { names: &["notes", "notlar"], packages: &["com.coloros.note", "com.google.android.keep"] },
     Alias {
-        names: &["files"],
+        names: &["files", "dosyalar"],
         packages: &["com.google.android.documentsui", "com.android.documentsui", "com.coloros.filemanager"],
     },
-    Alias { names: &["browser", "chrome"], packages: &["com.android.chrome", "org.lineageos.jelly"] },
+    Alias { names: &["browser", "chrome", "tarayıcı"], packages: &["com.android.chrome", "org.lineageos.jelly"] },
     Alias {
-        names: &["camera"],
+        names: &["camera", "kamera"],
         packages: &[
             "com.android.camera2",
             "com.android.camera",
@@ -47,7 +47,7 @@ const ALIASES: &[Alias] = &[
         ],
     },
     Alias {
-        names: &["gallery"],
+        names: &["gallery", "galeri"],
         packages: &["com.google.android.apps.photos", "com.coloros.gallery3d", "com.android.gallery3d"],
     },
     Alias {
@@ -274,6 +274,30 @@ mod tests {
             assert!(!alias_candidates(name).unwrap().contains(&"com.android.vending"), "{name}");
         }
         assert_eq!(alias_candidates("nope"), None);
+    }
+
+    #[test]
+    fn turkish_aliases_resolve_to_the_same_candidates_without_the_label_cache() {
+        for (tr, en) in [
+            ("ayarlar", "settings"),
+            ("hesap makinesi", "calculator"),
+            ("saat", "clock"),
+            ("notlar", "notes"),
+            ("dosyalar", "files"),
+            ("kamera", "camera"),
+            ("galeri", "gallery"),
+            ("tarayıcı", "browser"),
+        ] {
+            assert_eq!(alias_candidates(tr), alias_candidates(en), "{tr} -> {en}");
+        }
+        let dev = fake_device_for_resolution(
+            "launch-turkish-alias",
+            "",
+            |pkg| (pkg == "com.android.settings").then_some("com.android.settings/.Settings"),
+        );
+        let (pkg, component) = resolve_package(&dev, "Ayarlar").unwrap();
+        assert_eq!(pkg, "com.android.settings");
+        assert_eq!(component.as_deref(), Some("com.android.settings/.Settings"));
     }
 
     #[test]

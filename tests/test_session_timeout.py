@@ -29,3 +29,47 @@ def test_session_timeout_reports_a_stopped_task_with_a_timeout_reason():
             await session.close()
 
     asyncio.run(run())
+
+
+def test_fresh_wait_scales_with_the_frame_interval_and_keeps_its_message():
+    from types import SimpleNamespace
+
+    from freefall.types import Frame
+
+    async def run():
+        session = Session(Config(max_seconds=10))
+        emitted = []
+
+        async def emit(kind, **data):
+            emitted.append((kind, data))
+
+        session.emit = emit
+        session.ring.push(Frame(b"", 1, 1, 10.0))
+        session.ring.push(Frame(b"", 1, 1, 15.3))  # 5.3 s grab interval
+        assert abs(session.fresh_timeout() - 13.25) < 1e-9
+
+        session.fresh_after = 15.3
+        seen = []
+
+        async def wait_for(predicate, timeout, poll=0.015):
+            seen.append(timeout)
+            return None
+
+        session.ring.wait_for = wait_for
+        task = session.tasks.add("slow frame", activate=True)
+        session.current = task.id
+
+        async def run_model(_):
+            raise AssertionError("the model must not run without a fresh frame")
+
+        try:
+            await session.plan(SimpleNamespace(run=run_model), task)
+            assert len(seen) == 1 and abs(seen[0] - 13.25) < 1e-9
+            error = [d for k, d in emitted if k == "error"][-1]
+            assert error["message"] == "waiting for a fresh frame"
+            assert session.tasks.notes(task.id) == ["waiting for a fresh frame"]
+            assert session.describe(session.tasks.get(task.id))["state"] == "stopped"
+        finally:
+            await session.close()
+
+    asyncio.run(run())

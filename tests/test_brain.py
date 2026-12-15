@@ -267,3 +267,51 @@ def test_missing_verifier_preserves_dry_run_and_explicit_opt_out():
         brain.decider = None
         result = asyncio.run(brain.run("check the label"))
         assert result.status == "done" and result.verified_p is None
+
+
+def test_app_not_found_is_fed_back_and_the_model_can_retry():
+    from types import SimpleNamespace
+
+    from freefall.act.executor import ExecResult, Executor
+    from freefall.server.dispatch import SessionBrain
+
+    class Sink(Executor):
+        def __init__(self):
+            super().__init__(DryRunBackend(), clock, ks)
+            self.opened = []
+            self.s = SimpleNamespace(
+                local=True, held=self.held, state={}, serial=0, cmd_id="", emit=self._emit
+            )
+
+        async def _emit(self, *args, **kwargs):
+            return None
+
+        async def execute(self, cmd, frame):
+            if cmd.verb == "open":
+                self.opened.append(cmd.args["text"])
+                if cmd.args["text"] == "Ayarlar":
+                    return ExecResult(cmd, error="app_not_found")
+            return ExecResult(cmd, posted_t=clock.now())
+
+    clock = SessionClock()
+    ring = FrameRing()
+    ring.push(Frame(b"\xff\xd8jpeg", 706, 1568, clock.now()))
+    provider = FakeProvider(script=['open "Ayarlar"\n', 'open "Settings"\ndone "ok"\n'], chunk=5)
+    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    ks = KillSwitch()
+    sink = Sink()
+    brain = SessionBrain(
+        provider=provider,
+        decider=decider,
+        ring=ring,
+        executor=sink,
+        gate=SafetyGate(decider),
+        clock=clock,
+        killswitch=ks,
+        config=BrainConfig(max_turns=3, dry_run=True, client_os="android"),
+        printer=lambda m: None,
+    )
+    result = asyncio.run(brain.run("open calculator"))
+    assert result.status == "done", result
+    assert sink.opened == ["Ayarlar", "Settings"]
+    assert 'open "Ayarlar" failed: app_not_found' in provider.calls[1]["messages"][1].content

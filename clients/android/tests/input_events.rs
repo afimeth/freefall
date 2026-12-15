@@ -72,7 +72,7 @@ fn make_device(serial: &str, policy: Policy) -> (Arc<Device>, Calls) {
                 }
                 return Ok(Vec::new());
             }
-            if exec_out_cmd(args) == Some("screencap -p") {
+            if exec_out_cmd(args) == Some("screencap | gzip -1") {
                 return Ok((*png).clone());
             }
             Ok(Vec::new())
@@ -238,7 +238,7 @@ fn posts_taps_swipes_long_press_scroll_keys_and_text_via_adb_fallback() {
         .unwrap()
         .iter()
         .filter_map(|a| exec_out_cmd(a))
-        .any(|c| c == "screencap -p"));
+        .any(|c| c == "screencap | gzip -1"));
 }
 
 #[test]
@@ -376,7 +376,7 @@ fn double_click_checks_once_for_the_pair_and_delivers_both_taps() {
                 }
                 return Ok(Vec::new());
             }
-            if exec_out_cmd(args) == Some("screencap -p") {
+            if exec_out_cmd(args) == Some("screencap | gzip -1") {
                 let current = *g.lock().unwrap();
                 return Ok(if current == 100 { p.0.clone() } else { p.1.clone() });
             }
@@ -424,7 +424,7 @@ fn double_click_checks_once_for_the_pair_and_delivers_both_taps() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|a| exec_out_cmd(a) == Some("screencap -p"))
+        .filter(|a| exec_out_cmd(a) == Some("screencap | gzip -1"))
         .count();
     assert_eq!(caps, 1, "double click should check the fresh capture once for the pair");
 }

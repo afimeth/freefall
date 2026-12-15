@@ -99,7 +99,7 @@ fn seeded_device(
                 return Ok(b"com.android.launcher3/.Launcher\n".to_vec());
             }
         }
-        if exec_out_cmd(args) == Some("screencap -p") {
+        if exec_out_cmd(args) == Some("screencap | gzip -1") {
             return Ok((*png).clone());
         }
         if let Some(r) = extra(args) {
@@ -393,7 +393,7 @@ fn fresh_capture_checks_focus_and_thumbnail_and_updates_shared_on_refusal() {
         if shell_cmd(args) == Some("dumpsys window") {
             return Ok(unlocked_focus(&fb.lock().unwrap()).into_bytes());
         }
-        if exec_out_cmd(args) == Some("screencap -p") {
+        if exec_out_cmd(args) == Some("screencap | gzip -1") {
             let g = *gb.lock().unwrap();
             let p = pg.lock().unwrap();
             return Ok(if g == 100 { p.0.clone() } else { p.1.clone() });

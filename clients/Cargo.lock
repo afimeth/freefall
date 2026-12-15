@@ -533,6 +533,7 @@ dependencies = [
 name = "freefall-android"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "freefall-client-core",
  "jpeg-encoder",
  "libc",

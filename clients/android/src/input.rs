@@ -751,7 +751,7 @@ mod tests {
                     }
                 }
                 if args.get(2).map(String::as_str) == Some("exec-out")
-                    && cmd == Some("screencap -p")
+                    && cmd == Some("screencap | gzip -1")
                 {
                     return Ok(self.png.clone());
                 }

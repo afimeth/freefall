@@ -126,6 +126,29 @@ fn refresh_tree_discards_a_dump_when_screen_changed_during_it() {
 }
 
 #[test]
+fn refresh_tree_ignores_a_status_bar_only_change_during_dump() {
+    let runner = FakeRunner::new(|_, _| {
+        thread::sleep(Duration::from_millis(120));
+        Ok(fixture_bytes("settings.xml"))
+    });
+    let dev = device(runner);
+    set_screen(&dev, "com.example.settings/SettingsActivity", 10);
+    let d = dev.clone();
+    let handle = thread::spawn(move || refresh_tree(&d));
+    thread::sleep(Duration::from_millis(40));
+    {
+        let mut sh = dev.shared();
+        let thumb = sh.last_thumb.as_mut().unwrap();
+        for px in &mut thumb.px[..thumb.w as usize] {
+            *px = 250; // only the top status-bar row changes
+        }
+    }
+    let result = handle.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert!(dev.shared().tree.is_some());
+}
+
+#[test]
 fn refresh_tree_stores_matching_tree() {
     let runner = FakeRunner::new(|_, _| Ok(fixture_bytes("settings.xml")));
     let dev = device(runner);

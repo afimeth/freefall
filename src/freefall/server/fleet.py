@@ -41,7 +41,7 @@ STICKY_S = 120.0
 FOCUS_GRACE_S = 10.0  # keep frames coming this long after a task, for a quick follow-up
 DECIDER_TIMEOUT_S = 10.0
 DECIDER_MIN_P = 0.7
-MAX_ASK_OPTIONS = 4
+MAX_ASK_OPTIONS = 6
 
 ORDINALS = {
     "first": 0, "1st": 0, "one": 0, "1": 0, "birinci": 0, "ilk": 0, "bir": 0,

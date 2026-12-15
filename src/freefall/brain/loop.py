@@ -20,8 +20,8 @@ from ..act.executor import ExecResult
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from ..commands import (
-    GUIDE_VERBS, MAX_LABEL_CHARS, MUTATING, NORM1000, Command, LineParser, Rejected, coordinate_space, element_name,
-    parse_line, quote,
+    GRID, GUIDE_VERBS, MAX_LABEL_CHARS, MUTATING, NORM1000, PIXELS, Command, LineParser, Rejected, coordinate_space,
+    element_name, grid_to_frame, parse_line, quote,
 )
 from ..decide import base as dq
 from ..decide.base import Decider
@@ -611,6 +611,21 @@ class Brain:
                     self.print(f"ignored after done: {p.raw}")
                     self._log("after_done", turn=turn, raw=p.raw)
                     continue
+                if (
+                    isinstance(p, Rejected)
+                    and self.space == PIXELS
+                    and frame.width < GRID
+                    and frame.height > frame.width * 1.5
+                    and "outside screenshot" in p.reason
+                ):
+                    # A model that ignored the pixel prompt on a tall portrait
+                    # frame may write 0-1000 coordinates. If the line fits the
+                    # grid, rescale it instead of dropping it.
+                    alt = parse_line(p.raw, width=GRID + 1, height=GRID + 1, index=p.index,
+                                     elements=table if table else None)
+                    if isinstance(alt, Command):
+                        p = grid_to_frame(alt, frame.width, frame.height)
+                        self.print(f"rescaled grid line: {alt.source or alt.raw!r} -> {p.raw!r}")
                 if isinstance(p, Rejected):
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")

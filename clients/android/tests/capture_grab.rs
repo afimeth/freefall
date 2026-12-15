@@ -36,9 +36,39 @@ fn grab_decodes_downscales_and_updates_shared() {
     drop(shared);
 
     let calls = fake.calls();
-    let screencap = calls.iter().find(|c| c.join(" ").contains("screencap -p")).expect("screencap call");
-    let expected: Vec<String> = ["-s", SERIAL, "exec-out", "screencap -p"].iter().map(|s| s.to_string()).collect();
+    let screencap = calls.iter().find(|c| c.join(" ").contains("screencap")).expect("screencap call");
+    let expected: Vec<String> = ["-s", SERIAL, "exec-out", "screencap | gzip -1"].iter().map(|s| s.to_string()).collect();
     assert_eq!(screencap, &expected);
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+fn raw_screencap_rgba(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for v in [w, h, 1, 1] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for _ in 0..w * h {
+        out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+    out
+}
+
+#[test]
+fn grab_decompresses_raw_screencap_piped_through_gzip() {
+    let raw = raw_screencap_rgba(64, 128, [12, 34, 56]);
+    let (fake, dev) = setup(cfg(), &gzip(&raw));
+    let mut cap = AndroidCapture::new(dev.clone());
+    let frame = cap.grab(1, &full_plan(64.0, 128.0)).expect("grab");
+    assert_eq!((frame.width, frame.height), (64, 128));
+    assert_eq!(jpeg_size(&frame.jpeg), Some((64, 128)));
+    assert_eq!(dev.shared.lock().unwrap().size, (64, 128));
+    assert!(fake.calls().iter().any(|c| c.join(" ").contains("screencap | gzip -1")));
 }
 
 #[test]
