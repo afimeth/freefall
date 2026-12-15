@@ -65,7 +65,73 @@ CONFIG_PATHS = [
 CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
+    # Fleet mode opens a network listener and holds token hashes: user config only.
+    "fleet",
 })
+
+MACHINE_PATTERN = r"^[a-z0-9][a-z0-9-]{0,31}$"
+
+
+@dataclass
+class FleetConfig:
+    """[fleet] in the user config (or --config), never ./freefall.toml.
+
+    machine: the brain host's own client name (a loopback client may claim it
+    without a token). listen: HOST:PORT of the opt-in, token-only fleet
+    listener ("" = none). tokens: machine -> "sha256:<hex>" of its token; the
+    tokens themselves are never stored. aliases: spoken name -> machine.
+    """
+
+    machine: str = ""
+    listen: str = ""
+    ask_timeout_s: float = 45.0
+    decider: str = ""  # "" = the session decider
+    allow_any_interface: bool = False
+    tokens: dict[str, str] = field(default_factory=dict)
+    aliases: dict[str, str] = field(default_factory=dict)
+
+    def public(self) -> dict[str, Any]:
+        """For logs: machine names only, never hashes."""
+        return {
+            "machine": self.machine, "listen": self.listen, "ask_timeout_s": self.ask_timeout_s,
+            "decider": self.decider, "allow_any_interface": self.allow_any_interface,
+            "tokens": sorted(self.tokens), "aliases": dict(self.aliases),
+        }
+
+
+def _fleet_table(current: FleetConfig, value: Any) -> FleetConfig:
+    import re
+
+    if not isinstance(value, dict):
+        raise ValueError(f"config 'fleet' must be a table, got {value!r}")
+    out = FleetConfig(**{f.name: getattr(current, f.name) for f in fields(current)})
+    out.tokens, out.aliases = dict(current.tokens), dict(current.aliases)
+    names = {f.name for f in fields(out)}
+    for key, v in value.items():
+        key = str(key).replace("-", "_")
+        if key not in names:
+            raise ValueError(f"unknown config key fleet.{key}")
+        if key in ("tokens", "aliases"):
+            if not isinstance(v, dict) or not all(isinstance(k, str) and isinstance(x, str) for k, x in v.items()):
+                raise ValueError(f"config 'fleet.{key}' must be a table of strings")
+            for machine in (v if key == "tokens" else v.values()):
+                if not re.match(MACHINE_PATTERN, machine):
+                    raise ValueError(f"config 'fleet.{key}': {machine!r} is not a machine name (a-z, 0-9, -)")
+            if key == "tokens":
+                for machine, digest in v.items():
+                    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                        raise ValueError(f"config 'fleet.tokens.{machine}' must be sha256:<64 hex>, "
+                                         "made by `freefall fleet token`")
+                out.tokens.update(v)
+            else:
+                out.aliases.update({k.lower(): x for k, x in v.items()})
+            continue
+        setattr(out, key, _checked(f"fleet.{key}", getattr(out, key), v))
+    if out.machine and not re.match(MACHINE_PATTERN, out.machine):
+        raise ValueError(f"config 'fleet.machine': {out.machine!r} is not a machine name (a-z, 0-9, -)")
+    if out.ask_timeout_s <= 0:
+        raise ValueError("config 'fleet.ask_timeout_s' must be above 0")
+    return out
 
 
 def _is_loopback(host: str | None) -> bool:
@@ -172,6 +238,9 @@ class Config:
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
     data_dir: str = str(Path.home() / ".freefall")
 
+    # fleet mode (docs/n4-fleet.md): one brain, clients on several machines
+    fleet: FleetConfig = field(default_factory=FleetConfig)
+
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))
 
@@ -208,7 +277,9 @@ class Config:
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""
-        return {f.name: getattr(self, f.name) for f in fields(self)}
+        out = {f.name: getattr(self, f.name) for f in fields(self)}
+        out["fleet"] = self.fleet.public()
+        return out
 
 
 def _checked(key: str, current: Any, value: Any) -> Any:
@@ -253,6 +324,8 @@ def _apply(cfg: Config, data: dict[str, Any]) -> None:
                 cfg.set_key_env(vendor, str(env_name))
         elif key == "base_urls" and isinstance(value, dict):
             cfg.base_urls.update({k: str(v) for k, v in value.items()})
+        elif key == "fleet":
+            cfg.fleet = _fleet_table(cfg.fleet, value)
         elif key in names:
             setattr(cfg, key, _checked(key, getattr(cfg, key), value))
 
@@ -300,7 +373,7 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             raise ConfigError(f"cannot read config {p}: {detail}") from exc
     for f in fields(cfg):
         raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
-        if raw is not None and not isinstance(getattr(cfg, f.name), dict):
+        if raw is not None and not isinstance(getattr(cfg, f.name), (dict, FleetConfig)):
             setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw))
     for env, name in FREEFALL_ENVS.items():
         if os.environ.get(env):

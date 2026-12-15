@@ -7,7 +7,10 @@
   "x-endpoint": {
     "path": "/v1/session",
     "default_url": "ws://127.0.0.1:8765/v1/session",
-    "listen": "loopback only unless the user opts into a remote brain over wss://"
+    "listen": "loopback by default; the opt-in fleet listener accepts only token-authenticated clients on tailnet addresses",
+    "fleet_url_example": "ws://100.92.190.20:8767/v1/session",
+    "fleet_headers": {"Authorization": "Bearer <token hex>", "X-Freefall-Machine": "<machine name>"},
+    "fleet_auth": "On the fleet listener every upgrade needs both headers; the brain compares sha256(token) with the machine's entry in [fleet.tokens] and answers 401 before the upgrade otherwise. On the loopback listener a client without a token may only claim the brain host's own machine name ([fleet].machine)."
   },
   "x-media": {
     "header_struct": ">BdI",
@@ -23,8 +26,9 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "fleet"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "bad_command"],
+  "x-fleet-errors": ["fleet_unknown_machine", "fleet_busy", "fleet_no_screen", "fleet_ask_timeout", "fleet_target_left"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop"],
   "$ref": "#/$defs/Envelope",
   "$defs": {
@@ -36,10 +40,11 @@
         "type": {"enum": [
           "session.create", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
           "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
-          "live.start", "live.stop", "ax.result", "ax.elements",
+          "live.start", "live.stop", "ax.result", "ax.elements", "fleet.choice",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
           "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
-          "live.state", "live.transcript", "live.activity", "ax.query"
+          "live.state", "live.transcript", "live.activity", "ax.query",
+          "fleet.roster", "fleet.ask", "fleet.focus", "fleet.routed"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
         "session": {"type": ["string", "null"], "maxLength": 128},
@@ -60,6 +65,7 @@
         {"if": {"properties": {"type": {"const": "live.stop"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/Empty"}}}},
         {"if": {"properties": {"type": {"const": "ax.result"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AXResult"}}}},
         {"if": {"properties": {"type": {"const": "ax.elements"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AXElements"}}}},
+        {"if": {"properties": {"type": {"const": "fleet.choice"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/FleetChoice"}}}},
         {"if": {"properties": {"type": {"const": "session.created"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SessionCreated"}}}},
         {"if": {"properties": {"type": {"const": "computer.label.updated"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LabelUpdated"}}}},
         {"if": {"properties": {"type": {"const": "computer.commands"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Commands"}}}},
@@ -73,7 +79,11 @@
         {"if": {"properties": {"type": {"const": "live.state"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveState"}}}},
         {"if": {"properties": {"type": {"const": "live.transcript"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveTranscript"}}}},
         {"if": {"properties": {"type": {"const": "live.activity"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveActivity"}}}},
-        {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}}
+        {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}},
+        {"if": {"properties": {"type": {"const": "fleet.roster"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/FleetRoster"}}}},
+        {"if": {"properties": {"type": {"const": "fleet.ask"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/FleetAsk"}}}},
+        {"if": {"properties": {"type": {"const": "fleet.focus"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/FleetFocus"}}}},
+        {"if": {"properties": {"type": {"const": "fleet.routed"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/FleetRouted"}}}}
       ]
     },
     "BrainEnvelope": {
@@ -88,6 +98,36 @@
     "Rect": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
     "Size": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
     "DisplayId": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    "FleetMachine": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"},
+    "FleetScreenName": {
+      "description": "A display's output name (for example DP-1). Sizes come from session.create displays.",
+      "type": "object", "required": ["display", "name"], "additionalProperties": false,
+      "properties": {"display": {"$ref": "#/$defs/DisplayId"}, "name": {"type": "string", "maxLength": 64}}
+    },
+    "FleetJoin": {
+      "description": "session.create fleet: this client is one machine of a fleet. requests: it may send requests that get routed to other machines (default true).",
+      "type": "object", "required": ["v", "machine", "screens"], "additionalProperties": false,
+      "properties": {
+        "v": {"const": 1},
+        "machine": {"$ref": "#/$defs/FleetMachine"},
+        "screens": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/FleetScreenName"}},
+        "requests": {"type": "boolean"}
+      },
+      "examples": [{"v": 1, "machine": "monster", "screens": [{"display": 1, "name": "DP-1"}], "requests": true}]
+    },
+    "FleetScreen": {
+      "description": "One screen of the fleet. target_app is only the Private-mode target the client itself declared, never another app's name.",
+      "type": "object", "required": ["machine", "display", "name", "width_pt", "height_pt", "busy"], "additionalProperties": false,
+      "properties": {
+        "machine": {"$ref": "#/$defs/FleetMachine"},
+        "display": {"$ref": "#/$defs/DisplayId"},
+        "name": {"type": "string", "maxLength": 64},
+        "width_pt": {"type": "number", "minimum": 0},
+        "height_pt": {"type": "number", "minimum": 0},
+        "target_app": {"type": ["string", "null"], "maxLength": 256},
+        "busy": {"type": "boolean"}
+      }
+    },
 
     "SessionCreate": {
       "x-events": ["session.create"], "x-direction": "client-to-brain", "x-swift": "SessionCreate",
@@ -105,9 +145,11 @@
         "capabilities": {"type": "array", "items": {"type": "string"}},
         "drive_consent": {"type": "boolean"},
         "capture": {"enum": ["screen", "app"]},
-        "confirmations": {"type": "boolean"}
+        "confirmations": {"type": "boolean"},
+        "fleet": {"$ref": "#/$defs/FleetJoin"}
       },
-      "examples": [{"client": "Freefall.app/0.2", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["dry-run"], "mode": "dry-run", "input_backend": "dry-run", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]}]
+      "examples": [{"client": "Freefall.app/0.2", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["dry-run"], "mode": "dry-run", "input_backend": "dry-run", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]},
+                   {"client": "freefall-linux/0.1", "displays": [{"id": 1, "width_pt": 2560, "height_pt": 1440, "scale": 1, "origin": [0, 0]}], "modes": ["dry-run", "background"], "mode": "background", "input_backend": "portal-remote-desktop", "capabilities": ["ax.query", "ax.elements", "fleet"], "fleet": {"v": 1, "machine": "monster", "screens": [{"display": 1, "name": "DP-1"}]}}]
     },
     "Display": {
       "x-swift": "DisplayInfo", "x-direction": "client-to-brain",
@@ -265,9 +307,10 @@
       "type": "object", "required": ["label"], "additionalProperties": false,
       "properties": {
         "label": {"type": "string", "examples": ["Listening", "Thinking", "Working", "Paused", "Waiting for you", "Idle"]},
-        "detail": {"type": "string"}
+        "detail": {"type": "string"},
+        "machine": {"$ref": "#/$defs/FleetMachine", "description": "Fleet: set on copies relayed from the machine that runs the task"}
       },
-      "examples": [{"label": "Listening"}]
+      "examples": [{"label": "Listening"}, {"label": "Working", "machine": "monster"}]
     },
     "Commands": {
       "x-events": ["computer.commands"], "x-direction": "brain-to-client", "x-swift": "CommandsEvent",
@@ -332,8 +375,11 @@
     "Say": {
       "x-events": ["say"], "x-direction": "brain-to-client", "x-swift": "SayEvent",
       "type": "object", "required": ["text"], "additionalProperties": false,
-      "properties": {"text": {"type": "string"}},
-      "examples": [{"text": "This is a dry run."}]
+      "properties": {
+        "text": {"type": "string"},
+        "machine": {"$ref": "#/$defs/FleetMachine", "description": "Fleet: set on copies relayed from the machine that runs the task"}
+      },
+      "examples": [{"text": "This is a dry run."}, {"text": "Kate is open.", "machine": "monster"}]
     },
     "TaskUpdated": {
       "x-events": ["task.updated"], "x-direction": "brain-to-client", "x-swift": "TaskUpdated",
@@ -342,9 +388,11 @@
         "task_id": {"type": ["integer", "string"]},
         "state": {"enum": ["active", "queued", "done", "stopped"]},
         "title": {"type": "string"},
-        "notes": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]}
+        "notes": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
+        "machine": {"$ref": "#/$defs/FleetMachine", "description": "Fleet: set on copies relayed from the machine that runs the task"}
       },
-      "examples": [{"task_id": 1, "state": "active", "title": "show me a dry run", "notes": []}]
+      "examples": [{"task_id": 1, "state": "active", "title": "show me a dry run", "notes": []},
+                   {"task_id": 3, "state": "done", "title": "open Kate", "notes": ["instant: open \"Kate\""], "machine": "monster"}]
     },
     "ClockReport": {
       "x-events": ["clock.report"], "x-direction": "brain-to-client", "x-swift": "ClockReport",
@@ -361,8 +409,14 @@
     "Error": {
       "x-events": ["error"], "x-direction": "brain-to-client", "x-swift": "ErrorEvent",
       "type": "object", "required": ["code", "message"], "additionalProperties": false,
-      "properties": {"code": {"type": "string"}, "message": {"type": "string"}},
-      "examples": [{"code": "dry_run_only", "message": "a scripted model plans in dry-run only"}]
+      "description": "Fleet codes (x-fleet-errors): fleet_unknown_machine, fleet_busy, fleet_no_screen, fleet_ask_timeout, fleet_target_left.",
+      "properties": {
+        "code": {"type": "string"},
+        "message": {"type": "string"},
+        "machine": {"$ref": "#/$defs/FleetMachine", "description": "Fleet: set on copies relayed from the machine that runs the task"}
+      },
+      "examples": [{"code": "dry_run_only", "message": "a scripted model plans in dry-run only"},
+                   {"code": "fleet_target_left", "message": "monster disconnected during the task", "machine": "monster"}]
     },
     "LiveState": {
       "x-events": ["live.state"], "x-direction": "brain-to-client", "x-swift": "LiveState",
@@ -394,6 +448,61 @@
       "type": "object", "required": ["query_id"], "additionalProperties": false,
       "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]}},
       "examples": [{"query_id": "ax_1"}]
+    },
+
+    "FleetChoice": {
+      "x-events": ["fleet.choice"], "x-direction": "client-to-brain",
+      "description": "A UI answer to fleet.ask. Text and voice answers arrive as ordinary input.text.append / input.audio.end.",
+      "type": "object", "required": ["ask_id", "machine", "display"], "additionalProperties": false,
+      "properties": {"ask_id": {"type": "string", "maxLength": 64}, "machine": {"$ref": "#/$defs/FleetMachine"}, "display": {"$ref": "#/$defs/DisplayId"}},
+      "examples": [{"ask_id": "ask_1", "machine": "monster", "display": 1}]
+    },
+    "FleetRoster": {
+      "x-events": ["fleet.roster"], "x-direction": "brain-to-client",
+      "description": "Only to clients with capability fleet: after session.created and on every join or leave.",
+      "type": "object", "required": ["v", "self", "screens"], "additionalProperties": false,
+      "properties": {
+        "v": {"const": 1},
+        "self": {"$ref": "#/$defs/FleetMachine"},
+        "screens": {"type": "array", "items": {"$ref": "#/$defs/FleetScreen"}}
+      },
+      "examples": [{"v": 1, "self": "msi", "screens": [
+        {"machine": "monster", "display": 1, "name": "DP-1", "width_pt": 2560, "height_pt": 1440, "target_app": null, "busy": false},
+        {"machine": "msi", "display": 1, "name": "eDP-1", "width_pt": 1920, "height_pt": 1200, "busy": true}]}]
+    },
+    "FleetAsk": {
+      "x-events": ["fleet.ask"], "x-direction": "brain-to-client",
+      "description": "Which screen? Always sent together with a say carrying the same question, so headless and voice clients work without UI.",
+      "type": "object", "required": ["v", "ask_id", "question", "options"], "additionalProperties": false,
+      "properties": {
+        "v": {"const": 1},
+        "ask_id": {"type": "string", "maxLength": 64},
+        "question": {"type": "string"},
+        "options": {"type": "array", "items": {"$ref": "#/$defs/FleetScreen"}}
+      },
+      "examples": [{"v": 1, "ask_id": "ask_1", "question": "Which screen: monster (DP-1) or msi (eDP-1)?", "options": [
+        {"machine": "monster", "display": 1, "name": "DP-1", "width_pt": 2560, "height_pt": 1440, "busy": false},
+        {"machine": "msi", "display": 1, "name": "eDP-1", "width_pt": 1920, "height_pt": 1200, "busy": false}]}]
+    },
+    "FleetFocus": {
+      "x-events": ["fleet.focus"], "x-direction": "brain-to-client",
+      "description": "To the machine that runs a routed task: switch the full-screen capture display, and start (active) or stop streaming frames. Private-mode clients ignore display and keep their binding.",
+      "type": "object", "required": ["v", "display", "active"], "additionalProperties": false,
+      "properties": {"v": {"const": 1}, "display": {"$ref": "#/$defs/DisplayId"}, "active": {"type": "boolean"}},
+      "examples": [{"v": 1, "display": 1, "active": true}, {"v": 1, "display": 1, "active": false}]
+    },
+    "FleetRouted": {
+      "x-events": ["fleet.routed"], "x-direction": "brain-to-client",
+      "description": "To the origin: where its request went. Status from that machine follows as say, computer.label.updated, task.updated and error with machine set.",
+      "type": "object", "required": ["v", "task_id", "machine", "display", "text"], "additionalProperties": false,
+      "properties": {
+        "v": {"const": 1},
+        "task_id": {"type": ["integer", "string"]},
+        "machine": {"$ref": "#/$defs/FleetMachine"},
+        "display": {"$ref": "#/$defs/DisplayId"},
+        "text": {"type": "string"}
+      },
+      "examples": [{"v": 1, "task_id": 3, "machine": "monster", "display": 1, "text": "open Kate"}]
     }
   }
 }

@@ -1,4 +1,4 @@
-"""freefall run | doctor | replay | bench"""
+"""freefall run | doctor | replay | bench | serve | mcp | fleet"""
 from __future__ import annotations
 
 import argparse
@@ -844,7 +844,20 @@ def build_parser() -> argparse.ArgumentParser:
         serve.add_argument("--" + key)
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
+    serve.add_argument("--fleet-listen", metavar="HOST:PORT",
+                       help="opt-in token-only listener for fleet clients on other machines (tailnet address); "
+                            "overrides [fleet] listen")
     serve.set_defaults(func=cmd_serve)
+    fl = sub.add_parser("fleet", help="fleet mode: machine tokens and connected machines (docs/n4-fleet.md)")
+    fsub = fl.add_subparsers(dest="fleet_cmd", required=True)
+    ft = fsub.add_parser("token", help="make a token for a machine: printed once, only its hash is stored")
+    ft.add_argument("machine")
+    ft.add_argument("--config", help="config to write the hash into (default ~/.config/freefall/config.toml)")
+    ft.set_defaults(func=cmd_fleet_token)
+    fls = fsub.add_parser("list", help="configured machines, and the ones connected to a running brain")
+    fls.add_argument("--config", help="TOML config path")
+    fls.add_argument("--port", type=int, default=8765, help="the running brain's loopback port")
+    fls.set_defaults(func=cmd_fleet_list)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
@@ -917,8 +930,17 @@ def cmd_serve(args):
             return 2
     print(f"brain listening on ws://{args.host}:{args.port}/v1/session "
           f"(provider={cfg.provider} decider={cfg.decider})", flush=True)
+    from .server import fleet_address
+
     try:
-        asyncio.run(serve(args.host, args.port, cfg))
+        fleet_at = fleet_address(cfg, getattr(args, "fleet_listen", None))
+    except ValueError as exc:
+        print(f"error: fleet listener: {exc}", file=sys.stderr)
+        return 2
+    for note in fleet_notes(cfg, fleet_at):
+        print(f"note: {note}", flush=True)
+    try:
+        asyncio.run(serve(args.host, args.port, cfg, fleet_listen=getattr(args, "fleet_listen", None)))
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
@@ -929,6 +951,117 @@ def cmd_serve(args):
         raise
     except KeyboardInterrupt:
         return 0
+
+
+def fleet_notes(cfg: Config, fleet_at) -> list[str]:
+    f = cfg.fleet
+    if fleet_at is None:
+        return [f"fleet: on for loopback clients as {f.machine} (no network listener)"] if f.machine else []
+    host, port = fleet_at
+    shown = f"[{host}]" if ":" in host else host
+    return [f"fleet listener on ws://{shown}:{port}/v1/session, token required, for "
+            f"{', '.join(sorted(f.tokens))}" + (f"; loopback clients may join as {f.machine}" if f.machine else "")]
+
+
+def _user_config_path(args) -> Path:
+    from .config import CONFIG_PATHS
+
+    return Path(args.config).expanduser() if getattr(args, "config", None) else CONFIG_PATHS[0]
+
+
+def store_token_hash(path: Path, machine: str, digest: str) -> None:
+    """Write `machine = "sha256:..."` under [fleet.tokens] in `path`, keeping
+    the rest of the file. Atomic replace; the file ends up 0600."""
+    import re
+    import tempfile
+    import tomllib
+
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    tomllib.loads(text)  # refuse to edit a file that is not valid TOML
+    line = f'{machine} = "{digest}"'
+    lines = text.splitlines()
+    start = next((i for i, l in enumerate(lines) if l.strip() == "[fleet.tokens]"), None)
+    if start is None:
+        lines += (["", "[fleet.tokens]"] if lines else ["[fleet.tokens]"]) + [line]
+    else:
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
+        key = re.compile(rf'^\s*"?{re.escape(machine)}"?\s*=')
+        for i in range(start + 1, end):
+            if key.match(lines[i]):
+                lines[i] = line
+                break
+        else:
+            lines.insert(end, line)
+    out = "\n".join(lines) + "\n"
+    tomllib.loads(out)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(out)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def cmd_fleet_token(args) -> int:
+    import secrets
+
+    from .server.auth import hash_token, valid_machine
+
+    if not valid_machine(args.machine):
+        print("error: a machine name is 1-32 characters: a-z, 0-9 and -, starting with a letter or digit",
+              file=sys.stderr)
+        return 2
+    path = _user_config_path(args)
+    token = secrets.token_hex(32)
+    try:
+        store_token_hash(path, args.machine, hash_token(token))
+        load_config(path)  # the file still loads with the new entry
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot write {path}: {exc}", file=sys.stderr)
+        return 2
+    print(f"token for {args.machine} (shown once; only its sha256 is in {path}):", file=sys.stderr)
+    print(token, flush=True)
+    print(f"on {args.machine}: put it in ~/.config/freefall/fleet-token with mode 0600 "
+          "(umask 077; cat > ~/.config/freefall/fleet-token), then restart the brain", file=sys.stderr)
+    return 0
+
+
+def cmd_fleet_list(args) -> int:
+    import json
+    import socket
+
+    cfg = load_config(getattr(args, "config", None))
+    f = cfg.fleet
+    print(f"this brain's machine: {f.machine or '(not set)'}")
+    print(f"fleet listener: {f.listen or '(off)'}")
+    print("machines with a token: " + (", ".join(sorted(f.tokens)) or "none"))
+    if f.aliases:
+        print("aliases: " + ", ".join(f"{a} -> {m}" for a, m in sorted(f.aliases.items())))
+    if sys.platform == "win32":
+        print("connected: (ask the running brain through MCP on Windows)")
+        return 0
+    from .server import socket_path
+
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(5)
+            sock.connect(str(socket_path(args.port)))
+            sock.sendall(json.dumps({"op": "fleet_list"}).encode() + b"\n")
+            reply = json.loads(sock.makefile().readline())
+    except (OSError, ValueError):
+        print("connected: (no brain running on this port)")
+        return 0
+    value = reply.get("value") or {}
+    print("connected: " + (", ".join(value.get("members", [])) or "none"))
+    for sc in value.get("screens", []):
+        busy = " busy" if sc.get("busy") else ""
+        app = f" app={sc['target_app']}" if sc.get("target_app") else ""
+        print(f"  {sc['machine']}:{sc['display']} {sc['name']} {sc['width_pt']:.0f}x{sc['height_pt']:.0f}{app}{busy}")
+    return 0
 
 
 def cmd_mcp(args):

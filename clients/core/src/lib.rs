@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod fakes;
+pub mod fleet;
 pub mod lines;
 pub mod media;
 pub mod plan;
@@ -18,4 +19,4 @@ pub mod safety;
 pub mod session;
 pub mod transport;
 
-pub use session::{Client, ClientConfig};
+pub use session::{Client, ClientConfig, FleetJoin, Launcher};

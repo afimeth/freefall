@@ -18,6 +18,7 @@ public enum EventType {
     public static let liveStop = "live.stop"
     public static let axResult = "ax.result"
     public static let axElements = "ax.elements"
+    public static let fleetChoice = "fleet.choice"
     // brain -> client
     public static let liveState = "live.state"
     public static let liveTranscript = "live.transcript"
@@ -34,6 +35,11 @@ public enum EventType {
     public static let taskUpdated = "task.updated"
     public static let clockReport = "clock.report"
     public static let error = "error"
+    // fleet (one brain, several machines; Linux clients first, no Swift payload types yet)
+    public static let fleetRoster = "fleet.roster"
+    public static let fleetAsk = "fleet.ask"
+    public static let fleetFocus = "fleet.focus"
+    public static let fleetRouted = "fleet.routed"
 }
 
 /// `{"type", "id", "session", "ts", "data"}`.

@@ -4,6 +4,10 @@
 //! Defaults are the safe ones: dry-run mode (plan, post nothing), full-screen
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
+//!
+//! Fleet mode (`ClientConfig::fleet`): the client joins a fleet as one
+//! machine, streams frames only while the brain has focused it
+//! (`fleet.focus`), and logs the roster, questions and routes it is told about.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -20,6 +24,21 @@ use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
 
+/// Runs an `open "App"` line: launches or brings forward an installed app by
+/// name (never an arbitrary command line). Returns the `observed.via` value.
+pub type Launcher = fn(&str) -> Result<&'static str, String>;
+
+/// Fleet membership announced in session.create.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FleetJoin {
+    /// The machine name, `^[a-z0-9][a-z0-9-]{0,31}$`.
+    pub machine: String,
+    /// (display id, output name) per display, e.g. (1, "DP-1").
+    pub screens: Vec<(u32, String)>,
+    /// May requests typed here be routed to other machines?
+    pub requests: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     /// `client` in session.create, e.g. "freefall-windows/0.1".
@@ -28,6 +47,10 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// Some: join a fleet (capability `fleet`, frames only while focused).
+    pub fleet: Option<FleetJoin>,
+    /// Some: `open "App"` lines run through it outside dry-run.
+    pub launcher: Option<Launcher>,
 }
 
 impl ClientConfig {
@@ -38,8 +61,18 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            fleet: None,
+            launcher: None,
         }
     }
+}
+
+/// Loose app-name match, the brain's `same_app` rule: "Kate" matches
+/// "org.kde.kate", "Chrome" matches "Google Chrome".
+pub fn same_app(opened: &str, target: &str) -> bool {
+    let a = opened.trim().to_lowercase();
+    let b = target.trim().to_lowercase();
+    !a.is_empty() && !b.is_empty() && (a.contains(&b) || b.contains(&a))
 }
 
 const KEEP_FRAMES: usize = 16;
@@ -66,6 +99,11 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Fleet: frames flow only while true (set by `fleet.focus`).
+    pub fleet_active: bool,
+    pub roster: Option<FleetRoster>,
+    pub asks: Vec<FleetAsk>,
+    pub routed: Vec<FleetRouted>,
 }
 
 impl<T: Transport> Client<T> {
@@ -91,7 +129,17 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            fleet_active: false,
+            roster: None,
+            asks: Vec::new(),
+            routed: Vec::new(),
         }
+    }
+
+    /// Give the backends back (a fleet client keeps its capture and input
+    /// sessions across reconnects).
+    pub fn into_backends(self) -> Backends {
+        self.b
     }
 
     pub fn now(&self) -> f64 {
@@ -126,6 +174,15 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        let fleet = self.cfg.fleet.as_ref().map(|f| FleetCreate {
+            v: 1,
+            machine: f.machine.clone(),
+            screens: f.screens.iter().map(|(display, name)| FleetScreenName { display: *display, name: name.clone() }).collect(),
+            requests: (!f.requests).then_some(false),
+        });
+        if fleet.is_some() {
+            capabilities.push(FLEET_CAPABILITY.to_string());
+        }
         let create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays: self.b.capture.displays(),
@@ -135,6 +192,7 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            fleet,
         };
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
@@ -150,10 +208,21 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    /// Answer a `fleet.ask` from a UI (text and voice answers go through `send_text`).
+    pub fn send_choice(&mut self, ask_id: &str, machine: &str, display: u32) -> Result<(), String> {
+        self.send(ev::FLEET_CHOICE, &FleetChoice { ask_id: ask_id.into(), machine: machine.into(), display })
+    }
+
+    /// May this client send frames now? Always outside fleet mode; in a fleet
+    /// only while the brain has focused it.
+    pub fn frames_allowed(&self) -> bool {
+        self.cfg.fleet.is_none() || self.fleet_active
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        if self.stopped || self.guard.tripped().is_some() {
+        if self.stopped || self.guard.tripped().is_some() || !self.frames_allowed() {
             return Ok(false);
         }
         let display = self.cfg.scope.display();
@@ -274,6 +343,31 @@ impl<T: Transport> Client<T> {
                 };
                 self.send(ev::AX_RESULT, &AxResult { query_id: q.query_id.clone(), app, elements, frame })?;
             }
+            BrainEvent::FleetFocus(f) => {
+                // Full screen follows the brain's display; Private mode keeps its binding.
+                if let CaptureScope::FullScreen { display } = &mut self.cfg.scope {
+                    if self.b.capture.display_bounds(f.display).is_some() {
+                        *display = f.display;
+                    } else {
+                        self.log.push(format!("fleet.focus: unknown display {}", f.display));
+                    }
+                }
+                self.fleet_active = f.active && self.cfg.fleet.is_some();
+                self.log.push(format!("fleet focus display {} active {}", f.display, f.active));
+            }
+            BrainEvent::FleetRoster(r) => {
+                let names: Vec<String> = r.screens.iter().map(|s| format!("{}:{} {}", s.machine, s.display, s.name)).collect();
+                self.log.push(format!("fleet roster: {}", names.join(", ")));
+                self.roster = Some(r.clone());
+            }
+            BrainEvent::FleetAsk(a) => {
+                self.log.push(format!("fleet ask {}: {}", a.ask_id, a.question)); // the say carries it too
+                self.asks.push(a.clone());
+            }
+            BrainEvent::FleetRouted(r) => {
+                self.log.push(format!("fleet routed to {}:{}: {}", r.machine, r.display, r.text));
+                self.routed.push(r.clone());
+            }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -292,6 +386,10 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
+        if let Some(open) = lines::parse_open(&c.line) {
+            let name = open.map_err(|e| format!("bad_command: {e}"))?;
+            return self.run_open(c, &name);
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
@@ -309,6 +407,28 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
         let via = self.b.input.post(&events, self.cfg.mode, target)?;
+        Ok(json!({ "via": via }))
+    }
+
+    /// `open "App"`: planned in dry-run; otherwise the launcher, and in
+    /// background mode only the session's own target app.
+    fn run_open(&mut self, c: &WireCommand, name: &str) -> Result<Value, String> {
+        let target = self.binding();
+        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        if self.cfg.mode == Mode::DryRun {
+            return Ok(json!({ "via": "dry-run", "planned": [format!("open {name}")] }));
+        }
+        if self.cfg.mode == Mode::Background {
+            let ok = match &self.cfg.scope {
+                CaptureScope::Private { name: target_name, .. } => same_app(name, target_name),
+                CaptureScope::FullScreen { .. } => false,
+            };
+            if !ok {
+                return Err("off_target_app".into());
+            }
+        }
+        let launch = self.cfg.launcher.ok_or("bad_command: open is not supported by this client")?;
+        let via = launch(name)?;
         Ok(json!({ "via": via }))
     }
 

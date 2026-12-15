@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 import struct
 import uuid
 from contextlib import AsyncExitStack
@@ -14,9 +15,11 @@ from PIL import Image
 from .. import instant
 from ..audio.stt import make_stt
 from ..brain import BrainConfig
+from ..brain.prompt import fleet_screen_line
 from ..commands import PIXELS
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
+from ..config import MACHINE_PATTERN
 from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..tasks import TaskStore
@@ -27,6 +30,8 @@ from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive", "guide"}
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
+MIRRORED = frozenset({"say", "computer.label.updated", "task.updated", "error"})  # fleet relay to the origin
+MACHINE_RE = re.compile(MACHINE_PATTERN)
 
 
 class NoModel:
@@ -100,12 +105,18 @@ class Session:
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
+        # Fleet mode (server/fleet.py). With router None nothing changes.
+        self.router = None
+        self.fleet_machine = None  # this client's machine name, from session.create fleet
+        self.fleet_screens = {}  # display id -> output name (fleet.screens)
+        self.fleet_requests = True  # may this client's requests go to other machines?
+        self.mirrors = []  # origin sessions that get copies of say/label/task/error during a routed task
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
-    async def emit(self, kind, **data):
+    async def emit(self, kind, /, **data):
         if self.ws is not None:
             await self.ws.send(
                 json.dumps(
@@ -119,6 +130,13 @@ class Session:
                     allow_nan=False,
                 )
             )
+        if self.mirrors and kind in MIRRORED and "machine" not in data:
+            for origin in list(self.mirrors):
+                try:
+                    await origin.emit(kind, **data, machine=self.fleet_machine)
+                except Exception:  # the origin went away; the routed task goes on (Router.forget stops it)
+                    if origin in self.mirrors:
+                        self.mirrors.remove(origin)
 
     async def emit_media(self, kind, payload):
         """Binary frame to the client (kind 3 = agent voice, PCM16 24 kHz)."""
@@ -191,6 +209,8 @@ class Session:
         self.capture_mode = capture or ("app" if self.target_app else "screen")
         if data.get("confirmations") is False:
             self.confirmations = False
+        if data.get("fleet") is not None:
+            self.join_fleet(data["fleet"])
         await self.emit(
             "session.created",
             session=self.id,
@@ -199,6 +219,35 @@ class Session:
             decider=self.cfg.decider,
         )
         await self.emit("computer.label.updated", label=self.status)
+
+    def join_fleet(self, fleet):
+        """Check and keep session.create `fleet`; Hub registers the member."""
+        if not isinstance(fleet, dict) or fleet.get("v") != 1 or set(fleet) - {"v", "machine", "screens", "requests"}:
+            raise ValueError("invalid fleet")
+        machine, screens = fleet.get("machine"), fleet.get("screens")
+        if not isinstance(machine, str) or not MACHINE_RE.match(machine) or "\n" in machine:
+            raise ValueError("invalid fleet machine")
+        if not isinstance(screens, list) or len(screens) > 16:
+            raise ValueError("invalid fleet screens")
+        names = {}
+        for sc in screens:
+            if not (isinstance(sc, dict) and type(sc.get("display")) is int and 0 <= sc["display"] <= 0xFFFFFFFF
+                    and isinstance(sc.get("name"), str) and len(sc["name"]) <= 64 and sc["name"].isprintable()):
+                raise ValueError("invalid fleet screen")
+            names[sc["display"]] = sc["name"]
+        requests = fleet.get("requests", True)
+        if not isinstance(requests, bool):
+            raise ValueError("invalid fleet requests")
+        if "fleet" not in self.capabilities:
+            raise ValueError("a fleet client must announce capability fleet")
+        self.fleet_machine, self.fleet_screens, self.fleet_requests = machine, names, requests
+
+    async def request_task(self, text):
+        """A request typed or spoken on this client: routed in fleet mode."""
+        if self.router is not None:
+            await self.router.handle(self, text, pointer=self.request_pointer)
+        else:
+            await self.start(text)
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
@@ -264,7 +313,7 @@ class Session:
         try:
             text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
             if text.strip() and not self.guard_tripped():
-                await self.start(text)
+                await self.request_task(text)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
             await self.emit(
@@ -308,7 +357,7 @@ class Session:
                 self.audio.clear()
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))
-                await self.start(d["text"])
+                await self.request_task(d["text"])
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -328,6 +377,8 @@ class Session:
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
                 await self.stop()
+                if self.router is not None:
+                    await self.router.nack(self)  # also stops a task it routed to another machine
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "live.start":
@@ -336,6 +387,10 @@ class Session:
                 await self.live_stop()
             case "ax.result":
                 self.resolve(d["query_id"], d)
+            case "fleet.choice":
+                if self.router is None:
+                    raise ValueError("not a fleet session")
+                await self.router.choice(self, d)
             case "ax.elements":
                 # Only from a client bound to one target app: its tables hold
                 # that app's elements and nothing else (PROTOCOL.md).
@@ -353,6 +408,8 @@ class Session:
                 ):
                     await self.stop()
                 if event["type"] == "task.activate":
+                    if self.router is not None:
+                        await self.router.focus(self)  # a fleet client streams frames only while focused
                     await self.start(self.tasks.get(key).title, key=key)
                 else:
                     self.tasks.done(key)
@@ -433,6 +490,11 @@ class Session:
         )
         if self.state:
             b.hints.append("Client state (untrusted): " + json.dumps(self.state)[:1024])
+        if self.fleet_machine:
+            d = self.displays.get(self.display, {})
+            b.hints.append(fleet_screen_line(
+                self.fleet_machine, self.display, self.fleet_screens.get(self.display) or f"screen-{self.display}",
+                d.get("width_pt", 0) or 0, d.get("height_pt", 0) or 0))
         if guide and self.guide_history:
             b.hints.append("Earlier in this conversation (oldest first):\n" + "\n".join(
                 f"- User asked: {q!r}; you answered: {a}" for q, a in self.guide_history[-GUIDE_HISTORY:]
@@ -657,22 +719,25 @@ class Session:
 
     async def stop(self, notify=True):
         self.stopping = True
-        self.audio.clear()
-        if self.live is not None:
-            self.live.cancel_tools()
-        self.fresh_after = self.clock.now()
-        for job in (self.transcription, self.job):
-            if job and not job.done() and job != asyncio.current_task():
-                job.cancel()
-                await asyncio.gather(job, return_exceptions=True)
-        if self.current:
-            self.stopped.add(self.current)
-            self.tasks.done(self.current)
-            self.current = None
-        self.stopping = False
-        if notify:
-            await self.label("Paused")
-            await self.publish_tasks()
+        try:
+            self.audio.clear()
+            if self.live is not None:
+                self.live.cancel_tools()
+            self.fresh_after = self.clock.now()
+            for job in (self.transcription, self.job):
+                if job and not job.done() and job != asyncio.current_task():
+                    job.cancel()
+                    await asyncio.gather(job, return_exceptions=True)
+            if self.current:
+                self.stopped.add(self.current)
+                self.tasks.done(self.current)
+                self.current = None
+            if notify:
+                # Still "stopping" here, so a fleet relay keeps mirroring these to the origin.
+                await self.label("Paused")
+                await self.publish_tasks()
+        finally:
+            self.stopping = False
 
     async def close(self):
         async with AsyncExitStack() as cleanup:
