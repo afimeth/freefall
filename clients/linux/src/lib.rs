@@ -20,6 +20,8 @@
 pub mod atspi;
 #[cfg(target_os = "linux")]
 pub mod capture;
+#[cfg(target_os = "linux")]
+pub mod input;
 pub mod display;
 pub mod proc;
 
