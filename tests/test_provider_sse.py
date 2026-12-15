@@ -55,3 +55,26 @@ def test_bad_line_does_not_hide_next_complete_object(monkeypatch):
         'data: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
     )
     assert collect(monkeypatch, body) == ["ok"]
+
+
+def test_thinking_off_asks_server_to_skip_it():
+    from freefall.providers.openai_compatible import build_payload
+
+    assert "chat_template_kwargs" not in build_payload("m", [Message("user", "hi")], [], 50)
+    p = build_payload("m", [Message("user", "hi")], [], 50, thinking=False)
+    assert p["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_model_thinking_from_config_and_env(tmp_path, monkeypatch):
+    from freefall.config import load_config
+    from freefall.providers.openai_compatible import create
+
+    cfg_file = tmp_path / "c.toml"
+    cfg_file.write_text("model_thinking = false\n")
+    assert create("vision", load_config(cfg_file)).thinking is False
+    empty = tmp_path / "empty.toml"
+    empty.write_text("")
+    monkeypatch.setenv("FREEFALL_MODEL_THINKING", "0")
+    assert load_config(empty).model_thinking is False
+    monkeypatch.delenv("FREEFALL_MODEL_THINKING")
+    assert create("vision", load_config(empty)).thinking is True

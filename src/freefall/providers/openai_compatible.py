@@ -10,7 +10,8 @@ from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 
-def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int,
+                  thinking: bool = True) -> dict:
     out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
     if images:
         if not out or out[-1]["role"] != "user":
@@ -20,7 +21,7 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         if text:
             parts.append({"type": "text", "text": text})
         out[-1]["content"] = parts
-    return {
+    payload = {
         "model": model,
         "messages": out,
         "stream": True,
@@ -28,6 +29,9 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         "temperature": 0.2,
         "stream_options": {"include_usage": True},
     }
+    if not thinking:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    return payload
 
 
 class OpenAICompatibleProvider:
@@ -35,7 +39,9 @@ class OpenAICompatibleProvider:
     supports_audio_in = False
     vendor = "openai-compatible"
 
-    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str | None = None):
+    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str | None = None,
+                 thinking: bool = True):
+        self.thinking = thinking
         if vendor:
             self.vendor = vendor
         self.model = model
@@ -54,7 +60,7 @@ class OpenAICompatibleProvider:
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        return build_payload(self.model, messages, images, max_tokens)
+        return build_payload(self.model, messages, images, max_tokens, self.thinking)
 
     async def stream(
         self,
@@ -92,4 +98,5 @@ class OpenAICompatibleProvider:
 
 def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompatibleProvider:
     key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
-    return OpenAICompatibleProvider(model, config.api_key(key_vendor), config.base_url(vendor), vendor=vendor)
+    return OpenAICompatibleProvider(model, config.api_key(key_vendor), config.base_url(vendor), vendor=vendor,
+                                    thinking=getattr(config, "model_thinking", True))

@@ -50,6 +50,7 @@ FREEFALL_ENVS = {
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
+    "FREEFALL_MODEL_THINKING": "model_thinking",
 }
 
 CWD_CONFIG = Path("freefall.toml")
@@ -189,6 +190,10 @@ class Config:
     max_turns: int = 6
     max_seconds: float = 120.0
     max_tokens: int = 600
+    # False: ask OpenAI-compatible servers (llama.cpp, vLLM) to skip the
+    # model's thinking (chat_template_kwargs.enable_thinking=false). Local
+    # thinking models otherwise spend the whole max_tokens before a command.
+    model_thinking: bool = True
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
