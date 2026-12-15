@@ -294,8 +294,15 @@ impl Adb {
 
     /// The front window as `"package/activity"`, from `dumpsys window`.
     pub fn focus(&self) -> Result<Option<String>, String> {
+        self.focus_with_window().map(|(focus, _)| focus)
+    }
+
+    /// The front window and the raw `dumpsys window` output it was parsed
+    /// from, so callers can also reject notification-shade/RemoteInput focus.
+    pub fn focus_with_window(&self) -> Result<(Option<String>, String), String> {
         let text = self.shell("dumpsys window", Duration::from_secs(5))?;
-        Ok(parse_focus(&text))
+        let focus = parse_focus(&text);
+        Ok((focus, text))
     }
 
     /// The kernel boot id: the stand-in binding's start time.
@@ -365,25 +372,63 @@ fn classify_state_error(err: &str) -> AdbState {
     }
 }
 
-/// Pick the first `package/activity` from `mCurrentFocus`, `mFocusedApp` or
-/// `mResumedActivity`. Keyguard/notification windows have no slash and yield
-/// None.
+fn focus_component(rest: &str) -> Option<String> {
+    for token in rest.split_whitespace() {
+        let token = token.trim_matches(|c: char| matches!(c, '}' | ')' | ',' | ';'));
+        let Some((pkg, activity)) = token.split_once('/') else { continue };
+        if pkg.is_empty() || pkg.contains('=') || pkg.contains('{') || activity.is_empty() {
+            continue;
+        }
+        return Some(format!("{pkg}/{activity}"));
+    }
+    None
+}
+
+fn line_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| line.split_once(key).map(|(_, rest)| rest))
+}
+
+/// Pick the current focused app as `package/activity`. A present
+/// `mCurrentFocus` that is a non-app window (NotificationShade, StatusBar,
+/// RemoteInput, `null`, ...) yields None instead of falling through to the
+/// app underneath it in `mFocusedApp`. Only when `mCurrentFocus` is absent do
+/// `mFocusedApp` and `mResumedActivity` supply the component.
 pub fn parse_focus(text: &str) -> Option<String> {
-    const KEYS: [&str; 4] = ["mCurrentFocus=", "mFocusedApp=", "mResumedActivity:", "mResumedActivity="];
-    for line in text.lines() {
-        for key in KEYS {
-            let Some(rest) = line.split_once(key).map(|(_, r)| r) else { continue };
-            for token in rest.split_whitespace() {
-                let token = token.trim_matches(|c: char| matches!(c, '}' | ')' | ',' | ';'));
-                let Some((pkg, activity)) = token.split_once('/') else { continue };
-                if pkg.is_empty() || pkg.contains('=') || pkg.contains('{') || activity.is_empty() {
-                    continue;
-                }
-                return Some(format!("{pkg}/{activity}"));
-            }
+    if let Some(rest) = line_after(text, "mCurrentFocus=") {
+        return focus_component(rest);
+    }
+    if let Some(rest) = line_after(text, "mFocusedApp=")
+        && let Some(component) = focus_component(rest)
+    {
+        return Some(component);
+    }
+    for key in ["mResumedActivity:", "mResumedActivity="] {
+        if let Some(rest) = line_after(text, key)
+            && let Some(component) = focus_component(rest)
+        {
+            return Some(component);
         }
     }
     None
+}
+
+/// True when `dumpsys window` says the notification shade or a RemoteInput
+/// window currently has input focus. Refuse Enter/Text there even if an app
+/// is listed underneath in `mFocusedApp`.
+pub fn shade_or_remote_input_focused(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        let is_focus_line = trimmed.starts_with("mCurrentFocus=")
+            || trimmed.starts_with("mFocusedWindow=")
+            || trimmed.contains(" mCurrentFocus=")
+            || trimmed.contains(" mFocusedWindow=");
+        if !is_focus_line {
+            return false;
+        }
+        ["NotificationShade", "RemoteInput", "StatusBar", "com.android.systemui"]
+            .iter()
+            .any(|needle| trimmed.contains(needle))
+    })
 }
 
 #[cfg(test)]
@@ -400,6 +445,13 @@ mod tests {
         assert_eq!(parse_focus(a14).as_deref(), Some("com.android.deskclock/com.android.deskclock.DeskClock"));
         assert_eq!(parse_focus("  mCurrentFocus=Window{9 u0 NotificationShade}"), None);
         assert_eq!(parse_focus("  mCurrentFocus=null"), None);
+        let shade_with_app = "  mCurrentFocus=Window{9 u0 NotificationShade}\n  mFocusedApp=ActivityRecord{2 u0 com.whatsapp/.Chat t7}\n";
+        assert_eq!(parse_focus(shade_with_app), None);
+        assert!(shade_or_remote_input_focused(shade_with_app));
+        let remote = "  mCurrentFocus=Window{9 u0 RemoteInput}\n  mFocusedApp=ActivityRecord{2 u0 com.whatsapp/.Chat t7}\n";
+        assert_eq!(parse_focus(remote), None);
+        assert!(shade_or_remote_input_focused(remote));
+        assert!(!shade_or_remote_input_focused(a11));
         let fallback = "  mFocusedApp=ActivityRecord{2 u0 com.android.chrome/org.chromium.chrome.browser.ChromeTabbedActivity t7}";
         assert_eq!(
             parse_focus(fallback).as_deref(),

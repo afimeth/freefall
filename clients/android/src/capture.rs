@@ -12,8 +12,9 @@
 //! changed boot id, is `capture_ended` and the supervisor rebuilds the
 //! device.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame};
@@ -31,6 +32,63 @@ pub const SCREENCAP_TIMEOUT: Duration = Duration::from_secs(6);
 pub const SCREENCAP_COMMAND: &str = "screencap | gzip -1";
 pub const DISPLAY_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DISPLAY_ID: u32 = 1;
+/// Recent grabbed frames kept per device until the next command batch ends,
+/// so a tap cannot pass against a frame captured after the one the model
+/// planned on.
+const RECENT_FRAME_LIMIT: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentFrame {
+    pub thumb: Thumb,
+    pub focus: Option<String>,
+}
+
+fn recent_map() -> &'static Mutex<HashMap<String, VecDeque<RecentFrame>>> {
+    static RECENT: OnceLock<Mutex<HashMap<String, VecDeque<RecentFrame>>>> = OnceLock::new();
+    RECENT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record one captured frame in the per-device recent-frame ring.
+pub fn record_recent(dev: &Device, thumb: Thumb, focus: Option<String>) {
+    let serial = dev.adb.serial().to_string();
+    let mut map = recent_map().lock().unwrap_or_else(|e| e.into_inner());
+    let ring = map.entry(serial).or_default();
+    ring.push_back(RecentFrame { thumb, focus });
+    while ring.len() > RECENT_FRAME_LIMIT {
+        ring.pop_front();
+    }
+}
+
+/// Frames grabbed for this device since the last command batch ended.
+pub fn recent_frames(dev: &Device) -> Vec<RecentFrame> {
+    let serial = dev.adb.serial().to_string();
+    let map = recent_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&serial).map(|ring| ring.iter().cloned().collect()).unwrap_or_default()
+}
+
+/// Reset the recent-frame history to one fresh frame after a refusal, or
+/// empty it when no fresh thumbnail was obtained.
+pub fn reset_recent(dev: &Device, thumb: Option<Thumb>, focus: Option<String>) {
+    let serial = dev.adb.serial().to_string();
+    let mut map = recent_map().lock().unwrap_or_else(|e| e.into_inner());
+    match thumb {
+        Some(thumb) => {
+            let mut ring = VecDeque::new();
+            ring.push_back(RecentFrame { thumb, focus });
+            map.insert(serial, ring);
+        }
+        None => {
+            map.remove(&serial);
+        }
+    }
+}
+
+/// End a command batch: later checks only require agreement with frames
+/// grabbed after this point.
+pub fn clear_recent(dev: &Device) {
+    let serial = dev.adb.serial().to_string();
+    recent_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&serial);
+}
 
 pub struct AndroidCapture {
     dev: Arc<Device>,
@@ -144,11 +202,12 @@ impl Capture for AndroidCapture {
         {
             let mut shared = self.dev.shared.lock().unwrap_or_else(|e| e.into_inner());
             shared.size = (dw, dh);
-            shared.last_thumb = Some(thumb);
+            shared.last_thumb = Some(thumb.clone());
             shared.frame_map = Some(FrameMap { dev: (dw, dh), frame: (scaled.width, scaled.height) });
-            shared.focus = focus;
+            shared.focus = focus.clone();
             shared.offline_since = None;
         }
+        record_recent(&self.dev, thumb, focus);
         Ok(Frame { jpeg, width: scaled.width, height: scaled.height, owner: Some(self.dev.binding) })
     }
 }

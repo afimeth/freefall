@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -254,6 +254,10 @@ struct DeviceState {
 type StateMap = Mutex<HashMap<String, Arc<Mutex<DeviceState>>>>;
 static STATES: OnceLock<StateMap> = OnceLock::new();
 static SCID_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Set by [`shutdown_all`] so a device thread that was mid-start cannot launch
+/// a new scrcpy server (and leave its adb forward/child behind) after the
+/// final stop pass.
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 fn states() -> &'static StateMap {
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -361,6 +365,9 @@ fn stderr_is_version_mismatch(stderr: &str) -> bool {
 }
 
 fn start_server(dev: &Device) -> Result<ServerHandle, StartError> {
+    if STOPPING.load(Ordering::SeqCst) {
+        return Err(StartError::Unavailable("input_unavailable: stopping".into()));
+    }
     let version = dev.cfg.scrcpy_version.as_str();
     if !valid_version(version) {
         return Err(StartError::Version("input_unavailable: scrcpy version".into()));
@@ -463,6 +470,9 @@ pub fn is_fallback(dev: &Device) -> bool {
 }
 
 fn try_send_locked(dev: &Device, serial: &str, st: &mut DeviceState, bytes: &[u8]) -> Result<bool, String> {
+    if STOPPING.load(Ordering::SeqCst) {
+        return Err("input_unavailable: stopping".into());
+    }
     if st.fallback {
         return Ok(false);
     }
@@ -623,6 +633,15 @@ pub fn stop_all() {
     }
 }
 
+/// Final process-shutdown pass: block new servers, then stop every one that
+/// was already running or racing with this call. Any `start_server` that got
+/// past the check while holding its device slot is still in the state map, so
+/// `stop_all` waits for its lock and removes it.
+pub fn shutdown_all() {
+    STOPPING.store(true, Ordering::SeqCst);
+    stop_all();
+}
+
 /// Test helper: put a device straight into the adb-input fallback mode.
 #[doc(hidden)]
 pub fn force_adb_input(dev: &Device) {
@@ -693,6 +712,34 @@ mod tests {
             Err("text_unsupported".into())
         );
         assert!(encode(&clipboard_message(1, &"x".repeat(MAX_CLIPBOARD_BYTES))).is_ok());
+    }
+
+    #[test]
+    fn stopping_flag_blocks_new_scrcpy_starts_before_touching_adb() {
+        use crate::config::{DeviceConfig, Policy};
+        use crate::device::{Device, Shared};
+        use crate::testing::FakeAdb;
+        use freefall_client_core::privacy::TargetBinding;
+
+        let fake = Arc::new(FakeAdb::new());
+        let dev = Device {
+            name: "test".into(),
+            cfg: DeviceConfig {
+                serial: "scrcpy-stopping".into(),
+                policy: Policy::Playground,
+                ..DeviceConfig::default()
+            },
+            adb: fake.adb("scrcpy-stopping"),
+            binding: TargetBinding { pid: 1, start_time: 1 },
+            shared: Mutex::new(Shared::default()),
+            boot_id: "boot".into(),
+        };
+        STOPPING.store(true, Ordering::SeqCst);
+        let msg = ControlMessage::Text("x".into());
+        let res = send(&dev, &msg);
+        STOPPING.store(false, Ordering::SeqCst);
+        assert_eq!(res, Err("input_unavailable: stopping".into()));
+        assert!(fake.calls().is_empty());
     }
 
     #[test]

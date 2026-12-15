@@ -191,7 +191,7 @@ fn posts_taps_swipes_long_press_scroll_keys_and_text_via_adb_fallback() {
         )
         .unwrap();
     let taps: Vec<String> = input_calls(&calls).into_iter().skip(before_double).collect();
-    assert_eq!(taps, vec!["input tap 10 11", "input tap 10 11"]);
+    assert_eq!(taps, vec!["input tap 10 11; sleep 0.08; input tap 10 11"]);
 
     let before_scroll = input_calls(&calls).len();
     input
@@ -419,7 +419,7 @@ fn double_click_checks_once_for_the_pair_and_delivers_both_taps() {
         )
         .unwrap();
     let taps: Vec<String> = input_calls(&calls).into_iter().filter(|c| c.starts_with("input tap")).collect();
-    assert_eq!(taps, vec!["input tap 10 11", "input tap 10 11"]);
+    assert_eq!(taps, vec!["input tap 10 11; sleep 0.08; input tap 10 11"]);
     let caps = calls
         .lock()
         .unwrap()

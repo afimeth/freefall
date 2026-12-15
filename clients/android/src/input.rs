@@ -8,7 +8,9 @@
 #[cfg(any(test, feature = "test-stub", debug_assertions))]
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
+use std::time::Instant;
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::lines::Button;
@@ -26,7 +28,7 @@ const LONG_PRESS_MS: u64 = 600;
 const DOUBLE_TAP_MS: u64 = 80;
 const MOVE_INTERVAL_MS: u64 = 16;
 const SCROLL_PX_PER_STEP: i64 = 40;
-const MAX_SCROLL_STEPS: i64 = 1000;
+const MAX_SCROLL_STEPS: i64 = 10;
 const FALLBACK_SCROLL_PX: i32 = 300;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -138,37 +140,109 @@ fn adb_swipe(dev: &Device, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<
     adb_shell(dev, &format!("input swipe {} {} {} {} {}", from.0, from.1, to.0, to.1, ms.max(1)))
 }
 
-fn inject_tap(dev: &Device, x: i32, y: i32, long: bool) -> Result<&'static str, String> {
-    if scrcpy::is_fallback(dev) {
-        adb_tap(dev, x, y, long)?;
-        return Ok("adb-input");
-    }
+fn adb_double_tap(dev: &Device, x: i32, y: i32) -> Result<(), String> {
+    // Both taps in one adb shell command with nothing else between them.
+    adb_shell(dev, &format!("input tap {x} {y}; sleep 0.08; input tap {x} {y}"))
+}
+
+fn tap_via_scrcpy(
+    dev: &Device,
+    x: i32,
+    y: i32,
+    long: bool,
+    mut send: impl FnMut(&ControlMessage) -> Result<bool, String>,
+    mut fallback: impl FnMut() -> Result<(), String>,
+) -> Result<&'static str, String> {
     let (w, h) = screen_size(dev)?;
     let down = scrcpy::touch_message(scrcpy::ACTION_DOWN, x, y, w, h);
-    if !scrcpy::send(dev, &down)? {
-        adb_tap(dev, x, y, long)?;
+    if !send(&down)? {
+        // Nothing reached the device yet: the adb fallback is still safe.
+        fallback()?;
         return Ok("adb-input");
     }
     if long {
         std::thread::sleep(Duration::from_millis(LONG_PRESS_MS));
     }
     let up = scrcpy::touch_message(scrcpy::ACTION_UP, x, y, w, h);
-    if !scrcpy::send(dev, &up)? {
-        adb_tap(dev, x, y, long)?;
-        return Ok("adb-input");
+    if !send(&up)? {
+        // ACTION_DOWN already went out; never replay the whole gesture through
+        // adb (that would leave a DOWN with no UP plus a second tap/long press).
+        return Err("input_unavailable: scrcpy touch interrupted after down".into());
     }
     Ok("scrcpy")
 }
 
-fn inject_swipe(dev: &Device, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<&'static str, String> {
+fn inject_tap(dev: &Device, x: i32, y: i32, long: bool) -> Result<&'static str, String> {
     if scrcpy::is_fallback(dev) {
-        adb_swipe(dev, from, to, ms)?;
+        adb_tap(dev, x, y, long)?;
         return Ok("adb-input");
     }
+    tap_via_scrcpy(
+        dev,
+        x,
+        y,
+        long,
+        |msg| scrcpy::send(dev, msg),
+        || adb_tap(dev, x, y, long),
+    )
+}
+
+fn double_tap_via_scrcpy(
+    dev: &Device,
+    x: i32,
+    y: i32,
+    mut send: impl FnMut(&ControlMessage) -> Result<bool, String>,
+    mut fallback: impl FnMut() -> Result<(), String>,
+) -> Result<&'static str, String> {
+    let (w, h) = screen_size(dev)?;
+    let down = scrcpy::touch_message(scrcpy::ACTION_DOWN, x, y, w, h);
+    if !send(&down)? {
+        fallback()?;
+        return Ok("adb-input");
+    }
+    let up = scrcpy::touch_message(scrcpy::ACTION_UP, x, y, w, h);
+    if !send(&up)? {
+        return Err("input_unavailable: scrcpy touch interrupted after down".into());
+    }
+    std::thread::sleep(Duration::from_millis(DOUBLE_TAP_MS));
+    if !send(&down)? {
+        return Err("input_unavailable: scrcpy double tap interrupted".into());
+    }
+    if !send(&up)? {
+        return Err("input_unavailable: scrcpy double tap interrupted".into());
+    }
+    Ok("scrcpy")
+}
+
+/// Deliver a same-spot double tap after one full safety check: down/up,
+/// 80 ms, down/up on the scrcpy socket or one adb shell command.
+fn inject_double_tap(dev: &Device, x: i32, y: i32) -> Result<&'static str, String> {
+    if scrcpy::is_fallback(dev) {
+        adb_double_tap(dev, x, y)?;
+        return Ok("adb-input");
+    }
+    double_tap_via_scrcpy(
+        dev,
+        x,
+        y,
+        |msg| scrcpy::send(dev, msg),
+        || adb_double_tap(dev, x, y),
+    )
+}
+
+fn swipe_via_scrcpy(
+    dev: &Device,
+    from: (i32, i32),
+    to: (i32, i32),
+    ms: u64,
+    mut send: impl FnMut(&ControlMessage) -> Result<bool, String>,
+    mut fallback: impl FnMut() -> Result<(), String>,
+) -> Result<&'static str, String> {
     let (w, h) = screen_size(dev)?;
     let down = scrcpy::touch_message(scrcpy::ACTION_DOWN, from.0, from.1, w, h);
-    if !scrcpy::send(dev, &down)? {
-        adb_swipe(dev, from, to, ms)?;
+    if !send(&down)? {
+        // Nothing reached the device yet: the adb fallback is still safe.
+        fallback()?;
         return Ok("adb-input");
     }
     let duration = ms.max(1);
@@ -179,18 +253,31 @@ fn inject_swipe(dev: &Device, from: (i32, i32), to: (i32, i32), ms: u64) -> Resu
         let x = round_i32(from.0 as f64 + (to.0 as f64 - from.0 as f64) * t);
         let y = round_i32(from.1 as f64 + (to.1 as f64 - from.1 as f64) * t);
         let mv = scrcpy::touch_message(scrcpy::ACTION_MOVE, x, y, w, h);
-        if !scrcpy::send(dev, &mv)? {
-            adb_swipe(dev, from, to, ms)?;
-            return Ok("adb-input");
+        if !send(&mv)? {
+            return Err("input_unavailable: scrcpy swipe interrupted after down".into());
         }
         std::thread::sleep(per);
     }
     let up = scrcpy::touch_message(scrcpy::ACTION_UP, to.0, to.1, w, h);
-    if !scrcpy::send(dev, &up)? {
+    if !send(&up)? {
+        return Err("input_unavailable: scrcpy swipe interrupted after down".into());
+    }
+    Ok("scrcpy")
+}
+
+fn inject_swipe(dev: &Device, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<&'static str, String> {
+    if scrcpy::is_fallback(dev) {
         adb_swipe(dev, from, to, ms)?;
         return Ok("adb-input");
     }
-    Ok("scrcpy")
+    swipe_via_scrcpy(
+        dev,
+        from,
+        to,
+        ms,
+        |msg| scrcpy::send(dev, msg),
+        || adb_swipe(dev, from, to, ms),
+    )
 }
 
 fn adb_keyevent_meta(dev: &Device, code: u32, meta: u32) -> Result<(), String> {
@@ -212,8 +299,7 @@ fn inject_key_press(dev: &Device, keycode: u32, meta: u32) -> Result<&'static st
     }
     let up = scrcpy::keycode_message(scrcpy::ACTION_UP, keycode, 0, meta);
     if !scrcpy::send(dev, &up)? {
-        adb_keyevent_meta(dev, keycode, meta)?;
-        return Ok("adb-input");
+        return Err("input_unavailable: scrcpy key interrupted after down".into());
     }
     Ok("scrcpy")
 }
@@ -284,8 +370,8 @@ fn inject_text(dev: &Device, text: &str) -> Result<&'static str, String> {
 }
 
 /// Pixels per wheel step, matching Linux `scroll_steps`: 40 px per line.
-/// A non-zero delta moves at least one step and more than 1000 steps is an
-/// error.
+/// A non-zero delta moves at least one step; more than 10 steps is refused
+/// (design section 5.2: one ±1.0 step per notch, up to 10).
 pub fn scroll_steps(px: i64) -> Result<i64, String> {
     if px == 0 {
         return Ok(0);
@@ -500,75 +586,64 @@ impl Input for AndroidInput {
         let gestures = plan_gestures(events)?;
         let dev_arc = self.dev.clone();
         let dev = dev_arc.as_ref();
-        let mut used_adb = false;
-        let mut last_tap: Option<(Instant, (i32, i32))> = None;
-
-        for g in gestures {
-            let v: &'static str = match g {
-                Gesture::Tap { x, y, long } => {
-                    let want = Duration::from_millis(DOUBLE_TAP_MS);
-                    let paired = !long
-                        && last_tap.is_some_and(|(at, pos)| near(pos, (x, y)) && at.elapsed() < want);
-                    if paired {
-                        // The second tap of a same-spot pair runs within 80 ms
-                        // of the first, before the first tap's effect can be
-                        // captured, so skip only the screencap compare. Policy,
-                        // keyguard, compose guard, deny labels and a fresh focus
-                        // check still run before injecting.
-                        let at = last_tap.map(|(at, _)| at).unwrap_or_else(Instant::now);
-                        let elapsed = at.elapsed();
-                        if elapsed < want {
-                            std::thread::sleep(want - elapsed);
-                        }
-                        safety::check_repeat_tap(dev, x, y)?;
-                        let v = inject_tap(dev, x, y, false)?;
-                        last_tap = Some((Instant::now(), (x, y)));
-                        v
-                    } else {
-                        let v = if long {
-                            safety::check(dev, &Action::Tap { x, y, node: None })?;
-                            inject_tap(dev, x, y, true)?
+        let result = (|| -> Result<&'static str, String> {
+            let mut used_adb = false;
+            let mut i = 0;
+            while i < gestures.len() {
+                let v: &'static str = match &gestures[i] {
+                    Gesture::Tap { x, y, long: false } => {
+                        let paired = gestures.get(i + 1).and_then(|next| match next {
+                            Gesture::Tap { x: nx, y: ny, long: false } if near((*x, *y), (*nx, *ny)) => {
+                                Some((*nx, *ny))
+                            }
+                            _ => None,
+                        });
+                        if let Some((nx, ny)) = paired {
+                            // One full check for the pair, then both taps as one
+                            // gesture with nothing (no dumpsys/screencap) between.
+                            safety::check(dev, &Action::Tap { x: *x, y: *y, node: None })?;
+                            let _ = (nx, ny);
+                            let v = inject_double_tap(dev, *x, *y)?;
+                            i += 1;
+                            v
                         } else {
-                            safe_tap(dev, x, y, None)?
-                        };
-                        last_tap = if long { None } else { Some((Instant::now(), (x, y))) };
-                        v
+                            safe_tap(dev, *x, *y, None)?
+                        }
                     }
+                    Gesture::Tap { x, y, long: true } => {
+                        safety::check(dev, &Action::Tap { x: *x, y: *y, node: None })?;
+                        inject_tap(dev, *x, *y, true)?
+                    }
+                    Gesture::Swipe { from, to, ms } => safe_swipe(dev, *from, *to, *ms)?,
+                    Gesture::Scroll { x, y, dx, dy } => {
+                        safety::check(dev, &Action::Swipe { from: (*x, *y), to: (*x, *y) })?;
+                        inject_scroll(dev, *x, *y, *dx, *dy)?
+                    }
+                    Gesture::KeyDown { key } => {
+                        let k = keys::require(key)?;
+                        safety::check(dev, &Action::Key { code: k.code })?;
+                        self.key_down(k)?
+                    }
+                    Gesture::KeyUp { key } => {
+                        let k = keys::require(key)?;
+                        self.key_up(k)?
+                    }
+                    Gesture::Text(text) => safe_text(dev, text)?,
+                    Gesture::Sleep(ms) => {
+                        std::thread::sleep(Duration::from_millis(*ms));
+                        i += 1;
+                        continue;
+                    }
+                };
+                if v == "adb-input" {
+                    used_adb = true;
                 }
-                Gesture::Swipe { from, to, ms } => {
-                    last_tap = None;
-                    safe_swipe(dev, from, to, ms)?
-                }
-                Gesture::Scroll { x, y, dx, dy } => {
-                    last_tap = None;
-                    safety::check(dev, &Action::Swipe { from: (x, y), to: (x, y) })?;
-                    inject_scroll(dev, x, y, dx, dy)?
-                }
-                Gesture::KeyDown { key } => {
-                    last_tap = None;
-                    let k = keys::require(&key)?;
-                    safety::check(dev, &Action::Key { code: k.code })?;
-                    self.key_down(k)?
-                }
-                Gesture::KeyUp { key } => {
-                    last_tap = None;
-                    let k = keys::require(&key)?;
-                    self.key_up(k)?
-                }
-                Gesture::Text(text) => {
-                    last_tap = None;
-                    safe_text(dev, &text)?
-                }
-                Gesture::Sleep(ms) => {
-                    std::thread::sleep(Duration::from_millis(ms));
-                    continue;
-                }
-            };
-            if v == "adb-input" {
-                used_adb = true;
+                i += 1;
             }
-        }
-        Ok(if used_adb { "adb-input" } else { "scrcpy" })
+            Ok(if used_adb { "adb-input" } else { "scrcpy" })
+        })();
+        crate::capture::clear_recent(dev);
+        result
     }
 }
 
@@ -706,58 +781,66 @@ mod tests {
         assert_eq!(scroll_steps(60), Ok(2));
         assert_eq!(scroll_steps(400), Ok(10));
         assert_eq!(scroll_steps(-400), Ok(-10));
-        assert_eq!(scroll_steps(40 * 1000), Ok(1000));
         assert_eq!(
-            scroll_steps(40 * 1001),
+            scroll_steps(40 * 11),
             Err("bad_command: scroll distance too large".into())
         );
         assert_eq!(
-            scroll_steps(-40 * 1001),
+            scroll_steps(-40 * 11),
             Err("bad_command: scroll distance too large".into())
         );
     }
 
-    #[test]
-    fn second_tap_rechecks_focus_and_refuses_when_the_front_app_changes() {
-        use std::sync::Mutex;
-        use crate::adb::{Adb, AdbRunner};
+    type Calls = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    struct ScriptRunner {
+        calls: Calls,
+        focus: Arc<std::sync::Mutex<String>>,
+        after_tap: Option<String>,
+        png: Vec<u8>,
+    }
+
+    impl crate::adb::AdbRunner for ScriptRunner {
+        fn run(&self, args: &[String], _timeout: Duration) -> Result<Vec<u8>, String> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let cmd = args.get(3).map(String::as_str);
+            if args.get(2).map(String::as_str) == Some("shell") {
+                match cmd {
+                    Some("dumpsys window") => {
+                        let f = self.focus.lock().unwrap().clone();
+                        return Ok(format!(
+                            "  mCurrentFocus=Window{{a1 u0 {f}}}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n"
+                        )
+                        .into_bytes());
+                    }
+                    Some(c) if c.starts_with("input tap") => {
+                        if let Some(next) = &self.after_tap {
+                            *self.focus.lock().unwrap() = next.clone();
+                        }
+                        return Ok(Vec::new());
+                    }
+                    _ => return Ok(Vec::new()),
+                }
+            }
+            if args.get(2).map(String::as_str) == Some("exec-out")
+                && cmd == Some("screencap | gzip -1")
+            {
+                return Ok(self.png.clone());
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    fn scripted_device(
+        serial: &str,
+        focus: &str,
+        after_tap: Option<&str>,
+        extra_compose: &[&str],
+    ) -> (Arc<Device>, Calls) {
+        use crate::adb::Adb;
         use crate::config::{DeviceConfig, Policy};
         use crate::device::Shared;
         use freefall_client_core::privacy::TargetBinding;
-
-        struct Runner {
-            calls: Arc<Mutex<Vec<Vec<String>>>>,
-            focus: Arc<Mutex<String>>,
-            png: Vec<u8>,
-        }
-        impl AdbRunner for Runner {
-            fn run(&self, args: &[String], _timeout: Duration) -> Result<Vec<u8>, String> {
-                self.calls.lock().unwrap().push(args.to_vec());
-                let cmd = args.get(3).map(String::as_str);
-                if args.get(2).map(String::as_str) == Some("shell") {
-                    match cmd {
-                        Some("dumpsys window") => {
-                            let f = self.focus.lock().unwrap().clone();
-                            return Ok(format!(
-                                "  mCurrentFocus=Window{{a1 u0 {f}}}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n"
-                            )
-                            .into_bytes());
-                        }
-                        Some("input tap 10 11") => {
-                            *self.focus.lock().unwrap() = "com.other/.Main".into();
-                            return Ok(Vec::new());
-                        }
-                        _ => return Ok(Vec::new()),
-                    }
-                }
-                if args.get(2).map(String::as_str) == Some("exec-out")
-                    && cmd == Some("screencap | gzip -1")
-                {
-                    return Ok(self.png.clone());
-                }
-                Ok(Vec::new())
-            }
-        }
 
         let mut png = Vec::new();
         {
@@ -767,32 +850,48 @@ mod tests {
             let mut writer = enc.write_header().unwrap();
             writer.write_image_data(&vec![100u8; 640 * 800]).unwrap();
         }
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let focus = Arc::new(Mutex::new("com.example/.Main".to_string()));
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let adb = Adb::with_runner(
-            "input-repeat-focus",
-            Arc::new(Runner { calls: calls.clone(), focus, png }),
+            serial,
+            Arc::new(ScriptRunner {
+                calls: calls.clone(),
+                focus: Arc::new(std::sync::Mutex::new(focus.to_string())),
+                after_tap: after_tap.map(str::to_string),
+                png,
+            }),
         );
         let dev = Arc::new(Device {
             name: "test".into(),
             cfg: DeviceConfig {
-                serial: "input-repeat-focus".into(),
+                serial: serial.into(),
                 policy: Policy::Playground,
+                extra_compose_packages: extra_compose.iter().map(|s| (*s).to_string()).collect(),
                 ..DeviceConfig::default()
             },
             adb,
             binding: TargetBinding { pid: 1, start_time: 1 },
-            shared: Mutex::new(Shared {
+            shared: std::sync::Mutex::new(Shared {
                 size: (640, 800),
                 last_thumb: Some(crate::device::Thumb { w: 80, h: 100, px: vec![100; 8000] }),
-                focus: Some("com.example/.Main".into()),
+                focus: Some(focus.into()),
                 ..Shared::default()
             }),
             boot_id: "boot".into(),
         });
+        (dev, calls)
+    }
+
+    #[test]
+    fn double_tap_is_one_checked_gesture_and_the_next_tap_is_fully_checked() {
+        let (dev, calls) = scripted_device(
+            "input-double-one-gesture",
+            "com.example/.Main",
+            Some("com.other/.Main"),
+            &[],
+        );
         scrcpy::force_adb_input(&dev);
         let mut input = AndroidInput::new(dev);
-        let err = input
+        input
             .post(
                 &[
                     PlannedEvent::MouseMove { x: 10.0, y: 11.0 },
@@ -804,15 +903,168 @@ mod tests {
                 Mode::Drive,
                 None,
             )
+            .unwrap();
+        let recorded = calls.lock().unwrap().clone();
+        let dumpsys = recorded
+            .iter()
+            .filter(|a| a.get(3).map(String::as_str) == Some("dumpsys window"))
+            .count();
+        assert_eq!(dumpsys, 2, "one full check (keyguard + focus) for the pair");
+        let taps: Vec<String> = recorded
+            .iter()
+            .filter_map(|a| a.get(3))
+            .filter(|c| c.starts_with("input "))
+            .cloned()
+            .collect();
+        assert_eq!(taps, vec!["input tap 10 11; sleep 0.08; input tap 10 11"]);
+
+        // A later single tap is a new command batch and gets full fresh checks;
+        // the screen changed during the previous tap, so it is refused.
+        let err = input
+            .post(
+                &[
+                    PlannedEvent::MouseMove { x: 10.0, y: 11.0 },
+                    PlannedEvent::MouseDown { button: Button::Left },
+                    PlannedEvent::MouseUp { button: Button::Left },
+                ],
+                Mode::Drive,
+                None,
+            )
             .unwrap_err();
         assert_eq!(err, safety::STALE_FOCUS);
-        let taps = calls
+        let taps_after = calls
             .lock()
             .unwrap()
             .iter()
-            .filter(|a| a.get(3).map(String::as_str) == Some("input tap 10 11"))
+            .filter_map(|a| a.get(3))
+            .filter(|c| c.starts_with("input "))
             .count();
-        assert_eq!(taps, 1, "the refused second tap must not be injected");
+        assert_eq!(taps_after, 1, "the stale tap must not be injected");
+    }
+
+    #[test]
+    fn in_batch_tap_then_text_refuses_after_the_focus_changes() {
+        let (dev, calls) = scripted_device(
+            "input-inbatch",
+            "com.android.launcher3/.Launcher",
+            Some("com.example.chat/.Main"),
+            &["com.example.chat"],
+        );
+        scrcpy::force_adb_input(&dev);
+        let mut input = AndroidInput::new(dev);
+        let err = input
+            .post(
+                &[
+                    PlannedEvent::MouseMove { x: 10.0, y: 11.0 },
+                    PlannedEvent::MouseDown { button: Button::Left },
+                    PlannedEvent::MouseUp { button: Button::Left },
+                    PlannedEvent::Unicode { text: "hi".into() },
+                    PlannedEvent::KeyDown { key: "return".into() },
+                    PlannedEvent::KeyUp { key: "return".into() },
+                ],
+                Mode::Drive,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err, safety::STALE_FOCUS);
+        let input_cmds: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.get(3))
+            .filter(|c| c.starts_with("input "))
+            .cloned()
+            .collect();
+        assert_eq!(input_cmds, vec!["input tap 10 11"], "no text or enter may follow");
+    }
+
+    #[test]
+    fn a_partial_scrcpy_gesture_is_not_replayed_through_adb() {
+        let (dev, _calls) = scripted_device("input-partial", "com.example/.Main", None, &[]);
+        let mut fallbacks = 0;
+        let err = tap_via_scrcpy(
+            &dev,
+            10,
+            11,
+            false,
+            |msg| Ok(!matches!(msg, ControlMessage::Touch { action, .. } if *action == scrcpy::ACTION_UP)),
+            || {
+                fallbacks += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("interrupted after down"), "{err}");
+        assert_eq!(fallbacks, 0, "must not replay a tap after ACTION_DOWN");
+
+        let mut sent = 0;
+        let err = swipe_via_scrcpy(
+            &dev,
+            (10, 11),
+            (100, 100),
+            100,
+            |_msg| {
+                sent += 1;
+                Ok(sent == 1)
+            },
+            || {
+                fallbacks += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("after down"), "{err}");
+        assert_eq!(fallbacks, 0, "must not replay a swipe after ACTION_DOWN");
+
+        // Before any DOWN reached the device, fallback is still allowed.
+        let mut sent_none = 0;
+        let res = tap_via_scrcpy(
+            &dev,
+            10,
+            11,
+            false,
+            |_msg| {
+                sent_none += 1;
+                Ok(false)
+            },
+            || {
+                fallbacks += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok("adb-input"));
+        assert_eq!(sent_none, 1);
+        assert_eq!(fallbacks, 1);
+    }
+
+    #[test]
+    fn crate_contains_no_device_shell_input_tool_calls() {
+        // Design sections 8/10: the Android client must never use adb's
+        // scripting input tool. Build the needle at runtime so this test's own
+        // source does not match its scan.
+        let needle = [b"mon".as_slice(), b"key".as_slice()].concat();
+        fn scan(dir: &std::path::Path, needle: &[u8], hits: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    if name == "target" || name == ".git" || name == "node_modules" {
+                        continue;
+                    }
+                    scan(&path, needle, hits);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    let lower: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
+                    if lower.windows(needle.len()).any(|w| w == needle) {
+                        hits.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut hits = Vec::new();
+        scan(root, &needle, &mut hits);
+        assert!(hits.is_empty(), "forbidden input tool reference in: {hits:?}");
     }
 
     #[test]

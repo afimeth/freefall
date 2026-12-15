@@ -349,18 +349,49 @@ fn current_front_package(dev: &Device) -> Option<String> {
 }
 
 fn check_compose_guard(dev: &Device, a: &Action<'_>) -> Result<(), String> {
-    let (points, cx, cy, enter) = match a {
-        Action::Tap { x, y, .. } => (None, Some(*x), Some(*y), false),
-        Action::Swipe { from, to } => (Some((*from, *to)), None, None, false),
-        Action::Key { code } if *code == 66 || *code == 160 => (None, None, None, true),
+    let (points, cx, cy, enter, typed) = match a {
+        Action::Tap { x, y, .. } => (None, Some(*x), Some(*y), false, false),
+        Action::Swipe { from, to } => (Some((*from, *to)), None, None, false, false),
+        Action::Key { code } if *code == 66 || *code == 160 => (None, None, None, true, false),
+        Action::Text { .. } => (None, None, None, false, true),
         _ => return Ok(()),
     };
+    if enter || typed {
+        // Enter and text injection need a fresh app focus read, fail closed
+        // when the focus is unknown/system UI/not an app, and must still match
+        // the frame the model is acting on. This closes the in-batch
+        // launcher->chat and notification-shade quick-reply paths.
+        let (fresh, window) = dev
+            .adb
+            .focus_with_window()
+            .map_err(|_| "compose_guard: cannot read focus".to_string())?;
+        if crate::adb::shade_or_remote_input_focused(&window) {
+            return Err("compose_guard: notification shade or remote input focused".into());
+        }
+        let Some(focus) = fresh else {
+            return Err("compose_guard: unknown focus".into());
+        };
+        let Some(pkg) = front_package(&focus).map(str::to_string) else {
+            return Err("compose_guard: non-app focus".into());
+        };
+        if pkg == "com.android.systemui" {
+            return Err("compose_guard: systemui focused".into());
+        }
+        let shared_focus = {
+            let shared = dev.shared.lock().unwrap_or_else(|e| e.into_inner());
+            shared.focus.clone()
+        };
+        if shared_focus.as_deref() != Some(focus.as_str()) {
+            return Err(STALE_FOCUS.into());
+        }
+        if enter && is_compose_package(dev, &pkg) {
+            return Err(format!("compose_guard: enter in {pkg}"));
+        }
+        return Ok(());
+    }
     let Some(pkg) = current_front_package(dev) else { return Ok(()) };
     if !is_compose_package(dev, &pkg) {
         return Ok(());
-    }
-    if enter {
-        return Err(format!("compose_guard: enter in {pkg}"));
     }
     let height = i64::from(dev.shared.lock().unwrap_or_else(|e| e.into_inner()).size.1);
     let threshold = height - compose_guard_px(dev);
@@ -605,11 +636,15 @@ fn thumb_dimensions(dev: &Device) -> (u32, u32) {
 }
 
 fn update_shared_after_refusal(dev: &Device, thumb: Option<Thumb>, focus: Option<String>) {
-    let mut shared = dev.shared.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = thumb {
-        shared.last_thumb = Some(t);
+    let recorded = thumb.clone();
+    {
+        let mut shared = dev.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = thumb {
+            shared.last_thumb = Some(t);
+        }
+        shared.focus = focus.clone();
     }
-    shared.focus = focus;
+    crate::capture::reset_recent(dev, recorded, focus);
 }
 
 fn cell_for(thumb: &Thumb, size: (u32, u32), x: i32, y: i32) -> (i64, i64) {
@@ -652,11 +687,14 @@ fn check_fresh(dev: &Device, a: &Action<'_>) -> Result<(), String> {
         _ => return Ok(()),
     };
     let fresh_focus = dev.adb.focus().map_err(|e| format!("stale_target: {e}"))?;
+    let recent = crate::capture::recent_frames(dev);
     let (shared_focus, old_thumb) = {
         let shared = dev.shared.lock().unwrap_or_else(|e| e.into_inner());
         (shared.focus.clone(), shared.last_thumb.clone())
     };
-    if fresh_focus != shared_focus {
+    let focus_changed = fresh_focus != shared_focus
+        || recent.iter().any(|frame| frame.focus != fresh_focus);
+    if focus_changed {
         let thumb = crate::capture::fresh_thumb(dev).ok();
         update_shared_after_refusal(dev, thumb, fresh_focus);
         return Err(STALE_FOCUS.into());
@@ -667,18 +705,23 @@ fn check_fresh(dev: &Device, a: &Action<'_>) -> Result<(), String> {
         return Err("stale_target: no frame thumbnail".into());
     };
     let size = thumb_dimensions(dev);
-    let changed = if old.w != fresh.w || old.h != fresh.h {
-        true
-    } else {
-        let d1 = window_diff(&old, &fresh, size, from.0, from.1);
-        if d1 > THUMB_DIFF_LIMIT {
-            true
-        } else if let Some(to) = to {
-            window_diff(&old, &fresh, size, to.0, to.1) > THUMB_DIFF_LIMIT
+    let differs = |old: &Thumb| {
+        if old.w != fresh.w || old.h != fresh.h {
+            return true;
+        }
+        if window_diff(old, &fresh, size, from.0, from.1) > THUMB_DIFF_LIMIT {
+            return true;
+        }
+        if let Some(to) = to {
+            window_diff(old, &fresh, size, to.0, to.1) > THUMB_DIFF_LIMIT
         } else {
             false
         }
     };
+    // Compare against the latest shared frame and every frame grabbed since
+    // the previous command batch ended: if any possible planning frame shows
+    // a different screen, the target is stale.
+    let changed = differs(&old) || recent.iter().any(|frame| differs(&frame.thumb));
     if changed {
         update_shared_after_refusal(dev, Some(fresh), fresh_focus);
         return Err(if to.is_some() { STALE_SWIPE } else { STALE_TAP }.into());
@@ -697,27 +740,10 @@ pub fn check(dev: &Device, a: &Action<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// Re-run the cheap checks for the second tap of a same-spot pair: policy,
-/// keyguard, compose guard, deny labels and a fresh focus comparison. The
-/// caller skips only the screencap/thumbnail comparison because the first tap
-/// happened less than 80 ms earlier.
+/// A second tap gets the full check; a same-spot double tap is checked once
+/// and then injected as one gesture by the input backend.
 pub fn check_repeat_tap(dev: &Device, x: i32, y: i32) -> Result<(), String> {
-    let action = Action::Tap { x, y, node: None };
-    check_policy(dev, &action)?;
-    check_keyguard(dev, &action)?;
-    check_open_deny(dev, &action)?;
-    check_compose_guard(dev, &action)?;
-    check_deny(dev, &action)?;
-    let fresh_focus = dev.adb.focus().map_err(|e| format!("stale_target: {e}"))?;
-    let shared_focus = {
-        let shared = dev.shared.lock().unwrap_or_else(|e| e.into_inner());
-        shared.focus.clone()
-    };
-    if fresh_focus != shared_focus {
-        update_shared_after_refusal(dev, None, fresh_focus);
-        return Err(STALE_FOCUS.into());
-    }
-    Ok(())
+    check(dev, &Action::Tap { x, y, node: None })
 }
 
 #[cfg(test)]
@@ -893,6 +919,147 @@ mod tests {
             settings.shared.lock().unwrap().focus.as_deref(),
             Some("com.android.settings/.Settings")
         );
+    }
+
+    fn controllable_device(
+        serial: &str,
+        policy: crate::config::Policy,
+        focus: &str,
+    ) -> (Device, std::sync::Arc<crate::testing::FakeAdb>) {
+        use std::sync::Arc;
+        use crate::config::DeviceConfig;
+        use crate::device::Shared;
+        use crate::testing::FakeAdb;
+        use freefall_client_core::privacy::TargetBinding;
+
+        let fake = Arc::new(FakeAdb::new());
+        fake.on(
+            "dumpsys window",
+            format!(
+                "  mCurrentFocus=Window{{a1 u0 {focus}}}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n"
+            ),
+        );
+        let cfg = DeviceConfig { serial: serial.into(), policy, ..DeviceConfig::default() };
+        let dev = Device {
+            name: "test".into(),
+            cfg,
+            adb: fake.adb(serial),
+            binding: TargetBinding { pid: 1, start_time: 1 },
+            shared: Mutex::new(Shared { focus: Some(focus.into()), size: (640, 800), ..Shared::default() }),
+            boot_id: "boot".into(),
+        };
+        (dev, fake)
+    }
+
+    fn test_png(w: u32, h: u32, gray: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&vec![gray; (w * h) as usize]).unwrap();
+        }
+        out
+    }
+
+    fn gray_thumb(w: u32, h: u32, gray: u8) -> Thumb {
+        Thumb { w: w / 8, h: h / 8, px: vec![gray; ((w / 8) * (h / 8)) as usize] }
+    }
+
+    #[test]
+    fn compose_guard_refuses_text_and_enter_after_in_batch_focus_change() {
+        let (mut dev, fake) = controllable_device(
+            "s-inbatch",
+            crate::config::Policy::Playground,
+            "com.android.launcher3/.Launcher",
+        );
+        dev.cfg.extra_compose_packages = vec!["com.example.chat".into()];
+        // A tap opened a compose app during the batch, but the last frame's
+        // Shared.focus still says launcher. Text and Enter must both re-read
+        // focus fresh and refuse instead of trusting the old launcher frame.
+        fake.on(
+            "dumpsys window",
+            "  mCurrentFocus=Window{a1 u0 com.example.chat/.Main}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n",
+        );
+        assert_eq!(safety_check_text(&dev), Err(STALE_FOCUS.into()));
+        assert_eq!(safety_check_enter(&dev), Err(STALE_FOCUS.into()));
+        // Even if a fresh frame updates Shared.focus to the compose app, Enter
+        // stays blocked while Text is allowed.
+        dev.shared.lock().unwrap().focus = Some("com.example.chat/.Main".into());
+        assert_eq!(safety_check_enter(&dev), Err("compose_guard: enter in com.example.chat".into()));
+        assert_eq!(safety_check_text(&dev), Ok(()));
+    }
+
+    fn safety_check_text(dev: &Device) -> Result<(), String> {
+        check(dev, &Action::Text { len: 2 })
+    }
+
+    fn safety_check_enter(dev: &Device) -> Result<(), String> {
+        check(dev, &Action::Key { code: 66 })
+    }
+
+    #[test]
+    fn compose_guard_refuses_shade_remote_input_systemui_and_unknown_focus() {
+        for (serial, window) in [
+            (
+                "s-shade",
+                "  mCurrentFocus=Window{a1 u0 NotificationShade}\n  mFocusedApp=ActivityRecord{2 u0 com.whatsapp/.Chat t7}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n",
+            ),
+            (
+                "s-remote",
+                "  mCurrentFocus=Window{a1 u0 RemoteInput}\n  mFocusedApp=ActivityRecord{2 u0 com.whatsapp/.Chat t7}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n",
+            ),
+            (
+                "s-systemui",
+                "  mCurrentFocus=Window{a1 u0 com.android.systemui/com.android.systemui.statusbar.phone.StatusBar}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n",
+            ),
+            (
+                "s-nofocus",
+                "  mCurrentFocus=null\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n",
+            ),
+        ] {
+            let (dev, fake) = controllable_device(
+                serial,
+                crate::config::Policy::Playground,
+                "com.whatsapp/.Chat",
+            );
+            fake.on("dumpsys window", window);
+            assert!(safety_check_enter(&dev).is_err(), "{serial} enter should be refused");
+            assert!(safety_check_text(&dev).is_err(), "{serial} text should be refused");
+            // Non-enter keys do not go through the compose focus validation.
+            assert_eq!(check(&dev, &Action::Key { code: 4 }), Ok(()), "{serial}");
+        }
+    }
+
+    #[test]
+    fn fresh_check_refuses_when_any_recent_grab_differs_from_the_planning_frame() {
+        let (dev, fake) = controllable_device(
+            "s-ring",
+            crate::config::Policy::Playground,
+            "com.example/.Main",
+        );
+        fake.on("exec-out screencap | gzip -1", test_png(640, 800, 200));
+        let first = gray_thumb(640, 800, 100);
+        let second = gray_thumb(640, 800, 200);
+        crate::capture::clear_recent(&dev);
+        crate::capture::record_recent(&dev, first, Some("com.example/.Main".into()));
+        crate::capture::record_recent(&dev, second.clone(), Some("com.example/.Main".into()));
+        {
+            let mut sh = dev.shared.lock().unwrap();
+            sh.last_thumb = Some(second);
+            sh.focus = Some("com.example/.Main".into());
+        }
+        // The fresh capture matches the latest grab, but the earlier grab from
+        // the same command window shows a different screen: refuse as stale.
+        assert_eq!(safety_check_tap(&dev), Err(STALE_TAP.into()));
+        // Refusal resets the history to the fresh frame, so a retry passes.
+        assert_eq!(safety_check_tap(&dev), Ok(()));
+        crate::capture::clear_recent(&dev);
+    }
+
+    fn safety_check_tap(dev: &Device) -> Result<(), String> {
+        check(dev, &Action::Tap { x: 100, y: 100, node: None })
     }
 
     #[test]

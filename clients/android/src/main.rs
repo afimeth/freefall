@@ -241,7 +241,7 @@ fn exit_code(results: &[StopReason], signalled: bool) -> i32 {
 /// session: the supervisor threads get a short grace period to run their own
 /// shutdown hooks, then the process exits 0.
 fn cleanup_after_signal() {
-    freefall_android::scrcpy::stop_all();
+    freefall_android::scrcpy::shutdown_all();
     eprintln!("android: signal received; stopped scrcpy servers");
 }
 
