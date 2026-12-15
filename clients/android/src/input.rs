@@ -521,7 +521,7 @@ pub fn safe_swipe(dev: &Device, from: (i32, i32), to: (i32, i32), ms: u64) -> Re
 
 /// Key event after every safety check.
 pub fn safe_key(dev: &Device, keycode: u32, meta: u32) -> Result<&'static str, String> {
-    safety::check(dev, &Action::Key { code: keycode })?;
+    safety::check(dev, &Action::KeyWithMeta { code: keycode, meta })?;
     inject_key_press(dev, keycode, meta)
 }
 
@@ -607,7 +607,8 @@ impl Input for AndroidInput {
                     }
                     Gesture::KeyDown { key } => {
                         let k = keys::require(key)?;
-                        safety::check(dev, &Action::Key { code: k.code })?;
+                        let meta = self.held_meta | k.meta;
+                        safety::check(dev, &Action::KeyWithMeta { code: k.code, meta })?;
                         self.key_down(k)?
                     }
                     Gesture::KeyUp { key } => {
@@ -965,6 +966,46 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(input_cmds, vec!["input tap 10 11"], "no text or enter may follow");
+    }
+
+    #[test]
+    fn shifted_tab_and_space_are_refused_in_a_compose_package() {
+        let (dev, calls) = scripted_device("input-shift-tab", "com.whatsapp/.Chat", None, &[]);
+        scrcpy::force_adb_input(&dev);
+        let expected = "compose_guard: enter in com.whatsapp";
+        assert_eq!(
+            safety::check(&dev, &Action::KeyWithMeta { code: 61, meta: keys::meta::SHIFT }),
+            Err(expected.into())
+        );
+        assert_eq!(
+            safe_key(&dev, 61, keys::meta::SHIFT),
+            Err(expected.into())
+        );
+        assert_eq!(safe_key(&dev, 62, 0), Err(expected.into()));
+        let mut input = AndroidInput::new(dev);
+        input.held_meta = keys::meta::SHIFT;
+        let err = input
+            .post(
+                &[
+                    PlannedEvent::KeyDown { key: "tab".into() },
+                    PlannedEvent::KeyUp { key: "tab".into() },
+                    PlannedEvent::KeyDown { key: "space".into() },
+                    PlannedEvent::KeyUp { key: "space".into() },
+                ],
+                Mode::Drive,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err, expected);
+        let input_cmds: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.get(3))
+            .filter(|c| c.starts_with("input "))
+            .cloned()
+            .collect();
+        assert!(input_cmds.is_empty(), "no key may be injected: {input_cmds:?}");
     }
 
     #[test]

@@ -66,6 +66,9 @@ pub enum Action<'a> {
     Tap { x: i32, y: i32, node: Option<&'a UiNode> },
     Swipe { from: (i32, i32), to: (i32, i32) },
     Key { code: u32 },
+    /// A key event with its modifier meta state. Safety checks always test the
+    /// base keycode regardless of meta.
+    KeyWithMeta { code: u32, meta: u32 },
     Text { len: usize },
     Open { package: &'a str },
 }
@@ -273,7 +276,7 @@ fn check_policy(dev: &Device, a: &Action<'_>) -> Result<(), String> {
         PolicyKind::Observe => Err("policy_refused: observe-only device".into()),
         PolicyKind::NavOnly => {
             let code = match a {
-                Action::Key { code } => *code,
+                Action::Key { code } | Action::KeyWithMeta { code, .. } => *code,
                 _ => return Err("policy_refused: nav-only allows only HOME and BACK".into()),
             };
             if code != keys::HOME && code != keys::BACK {
@@ -302,8 +305,14 @@ fn check_policy(dev: &Device, a: &Action<'_>) -> Result<(), String> {
                     Err("policy_refused: package not in open_allow".into())
                 }
             }
-            Action::Key { code } if *code == keys::HOME || *code == keys::BACK => Ok(()),
-            Action::Key { .. } => Err("policy_refused: harmless allows only HOME and BACK keys".into()),
+            Action::Key { code } | Action::KeyWithMeta { code, .. }
+                if *code == keys::HOME || *code == keys::BACK =>
+            {
+                Ok(())
+            }
+            Action::Key { .. } | Action::KeyWithMeta { .. } => {
+                Err("policy_refused: harmless allows only HOME and BACK keys".into())
+            }
             Action::Tap { .. } | Action::Swipe { .. } => Err("policy_refused: harmless allows no taps or swipes".into()),
             Action::Text { .. } => Err("policy_refused: harmless allows no text".into()),
         },
@@ -312,7 +321,7 @@ fn check_policy(dev: &Device, a: &Action<'_>) -> Result<(), String> {
 }
 
 fn check_keyguard(dev: &Device, a: &Action<'_>) -> Result<(), String> {
-    if let Action::Key { code } = a
+    if let Action::Key { code } | Action::KeyWithMeta { code, .. } = a
         && (*code == keys::HOME || *code == keys::BACK)
     {
         return Ok(());
@@ -371,11 +380,25 @@ fn fresh_app_focus(dev: &Device) -> Result<(String, String), String> {
     Ok((focus, pkg))
 }
 
+/// Keys refused in compose packages: Android confirm keys (which press a
+/// focused button) and keys that can move focus away from the text field.
+fn is_compose_guard_key(code: u32) -> bool {
+    matches!(
+        code,
+        23 | 66 | 62 | 160 // DPAD_CENTER, ENTER, SPACE, NUMPAD_ENTER
+            | 61 // TAB
+            | 19 | 20 | 21 | 22 // DPAD arrows
+            | 92 | 93 // PAGE_UP, PAGE_DOWN
+    )
+}
+
 fn check_compose_guard(dev: &Device, a: &Action<'_>) -> Result<(), String> {
     let (points, cx, cy, enter, typed) = match a {
         Action::Tap { x, y, .. } => (None, Some(*x), Some(*y), false, false),
         Action::Swipe { from, to } => (Some((*from, *to)), None, None, false, false),
-        Action::Key { code } if *code == 66 || *code == 160 => (None, None, None, true, false),
+        Action::Key { code } | Action::KeyWithMeta { code, .. } if is_compose_guard_key(*code) => {
+            (None, None, None, true, false)
+        }
         Action::Text { .. } => (None, None, None, false, true),
         _ => return Ok(()),
     };
@@ -873,6 +896,22 @@ mod tests {
 
     #[test]
     fn compose_guard_refuses_enter_in_compose_packages_and_allows_other_apps() {
+        // Confirm keys, Tab, arrows and page keys are all refused in compose
+        // packages, including when a modifier meta is held (Shift+Tab).
+        let refused = [
+            (66u32, 0u32),
+            (160, 0),
+            (62, 0),
+            (23, 0),
+            (61, 0),
+            (61, keys::meta::SHIFT),
+            (19, 0),
+            (20, 0),
+            (21, 0),
+            (22, 0),
+            (92, 0),
+            (93, 0),
+        ];
         for pkg in [
             "com.whatsapp",
             "com.google.android.apps.messaging",
@@ -885,23 +924,35 @@ mod tests {
                 &format!("{pkg}/.Main"),
             );
             dev.cfg.extra_compose_packages = vec!["com.example.chat".into()];
-            for code in [66u32, 160u32] {
+            for (code, meta) in refused {
                 assert_eq!(
                     check(&dev, &Action::Key { code }),
                     Err(format!("compose_guard: enter in {pkg}")),
-                    "{pkg} {code}"
+                    "{pkg} key {code}"
+                );
+                assert_eq!(
+                    check(&dev, &Action::KeyWithMeta { code, meta }),
+                    Err(format!("compose_guard: enter in {pkg}")),
+                    "{pkg} key {code} meta {meta}"
                 );
             }
-            // Non-enter keys still pass the compose guard.
-            assert_eq!(check(&dev, &Action::Key { code: 4 }), Ok(()), "{pkg}");
+            // HOME and BACK stay allowed even in compose packages.
+            assert_eq!(check(&dev, &Action::Key { code: keys::HOME }), Ok(()), "{pkg} home");
+            assert_eq!(check(&dev, &Action::Key { code: keys::BACK }), Ok(()), "{pkg} back");
         }
         let settings = focused_device(
             "s-enter-settings",
             crate::config::Policy::Playground,
             "com.android.settings/.Settings",
         );
-        assert_eq!(check(&settings, &Action::Key { code: 66 }), Ok(()));
-        assert_eq!(check(&settings, &Action::Key { code: 160 }), Ok(()));
+        for (code, meta) in refused {
+            assert_eq!(check(&settings, &Action::Key { code }), Ok(()), "settings key {code}");
+            assert_eq!(
+                check(&settings, &Action::KeyWithMeta { code, meta }),
+                Ok(()),
+                "settings key {code} meta {meta}"
+            );
+        }
     }
 
     #[test]
