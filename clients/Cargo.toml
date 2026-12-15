@@ -1,11 +1,12 @@
-# Freefall Windows and Linux clients (Rust). The macOS client is Swift (app/,
-# later clients/macos/). Build and test from the repo root with `make test-clients`.
+# Freefall Windows, Linux and Android clients (Rust). The macOS client is Swift
+# (app/, later clients/macos/). Build and test from the repo root with
+# `make test-clients`.
 #
 # Dependencies are pinned exactly here (`=x.y.z`) and every transitive one is
 # fixed with its checksum in Cargo.lock. Build with `--locked`.
 [workspace]
 resolver = "3"
-members = ["core", "windows", "linux"]
+members = ["core", "windows", "linux", "android"]
 
 [workspace.package]
 version = "0.1.0"
@@ -28,6 +29,9 @@ atspi = { version = "=0.30.0", default-features = false, features = ["proxies", 
 futures-lite = "=2.7.0"
 jpeg-encoder = "=0.7.1"
 libc = "=0.2.191"
+# Android: decode screencap PNG and parse uiautomator XML. Both are pure Rust.
+png = "=0.18.1"
+roxmltree = "=0.21.3"
 
 [profile.release]
 lto = true
