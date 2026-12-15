@@ -113,32 +113,73 @@ fn shell_window(dev: &Device) -> Result<String, String> {
     dev.adb.shell("dumpsys window", Duration::from_secs(5)).map_err(|_| "keyguard_refused".to_string())
 }
 
+fn has_true_token(line: &str, key: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut from = 0;
+    while let Some(i) = line[from..].find(key) {
+        let start = from + i;
+        let end = start + key.len();
+        let before_ok = start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        if before_ok {
+            let rest = line[end..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val: String = after_eq
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != ';' && *c != ',')
+                    .collect();
+                let v = val.trim_end_matches('}').to_ascii_lowercase();
+                if v == "true" || v == "1" {
+                    return true;
+                }
+            }
+        }
+        from = end;
+        if from >= line.len() {
+            break;
+        }
+    }
+    false
+}
+
 /// Parse `dumpsys window` for the keyguard/lock screen flags across Android
-/// versions (the fixtures cover 10, 11 and 14).
+/// versions (the fixtures cover 10, 11 and 14). ColorOS/Android 10 only
+/// reports `KeyguardServiceDelegate`'s `showing=true`, `mIsShowing=true` and
+/// `isStatusBarKeyguard=true`; `showingAndNotOccluded` is true even while
+/// unlocked and must not be mistaken for `showing`.
 pub fn keyguard_showing(dumpsys_window: &str) -> bool {
-    const KEYS: [&str; 4] = ["mShowingLockscreen", "isKeyguardShowing", "mDreamingLockscreen", "mKeyguardShowing"];
+    const KEYS: [&str; 6] = [
+        "mShowingLockscreen",
+        "isKeyguardShowing",
+        "mDreamingLockscreen",
+        "mKeyguardShowing",
+        "isStatusBarKeyguard",
+        "mIsShowing",
+    ];
+    let mut keyguard_block_indent: Option<usize> = None;
     for line in dumpsys_window.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if let Some(block_indent) = keyguard_block_indent
+            && indent <= block_indent
+        {
+            keyguard_block_indent = None;
+        }
+        if keyguard_block_indent.is_some() && has_true_token(line, "showing") {
+            return true;
+        }
+        if trimmed.starts_with("KeyguardServiceDelegate") {
+            if has_true_token(line, "showing") {
+                return true;
+            }
+            keyguard_block_indent = Some(indent);
+        }
         for key in KEYS {
-            let mut from = 0;
-            while let Some(i) = line[from..].find(key) {
-                let start = from + i + key.len();
-                let rest = &line[start..];
-                let rest_trim = rest.trim_start();
-                if let Some(after_eq) = rest_trim.strip_prefix('=') {
-                    let val: String = after_eq
-                        .trim_start()
-                        .chars()
-                        .take_while(|c| !c.is_whitespace() && *c != ';' && *c != ',')
-                        .collect();
-                    let v = val.trim_end_matches('}').to_ascii_lowercase();
-                    if v == "true" || v == "1" {
-                        return true;
-                    }
-                }
-                from = start;
-                if from >= line.len() {
-                    break;
-                }
+            if has_true_token(line, key) {
+                return true;
             }
         }
     }
@@ -281,6 +322,16 @@ fn check_keyguard(dev: &Device, a: &Action<'_>) -> Result<(), String> {
         return Err("keyguard_refused".into());
     }
     Ok(())
+}
+
+/// Refuse `open` on policies that never allow it before resolving the
+/// package (which may push the server jar or run list_apps on the device).
+pub fn check_open_allowed_up_front(dev: &Device) -> Result<(), String> {
+    match policy_kind(dev) {
+        PolicyKind::Observe => Err("policy_refused: observe-only device".into()),
+        PolicyKind::NavOnly => Err("policy_refused: nav-only allows only HOME and BACK".into()),
+        PolicyKind::Harmless | PolicyKind::Playground => Ok(()),
+    }
 }
 
 fn check_open_deny(dev: &Device, a: &Action<'_>) -> Result<(), String> {
@@ -459,6 +510,49 @@ fn matching_tree(dev: &Device) -> Option<CachedTree> {
     (tree.fingerprint == fp && tree.focus == focus).then_some(tree)
 }
 
+fn node_path_for<'a>(roots: &'a [UiNode], target: &UiNode) -> Vec<&'a UiNode> {
+    fn walk<'a>(
+        n: &'a UiNode,
+        target: &UiNode,
+        path: &mut Vec<&'a UiNode>,
+        exact: &mut Option<Vec<&'a UiNode>>,
+        any: &mut Option<Vec<&'a UiNode>>,
+    ) {
+        path.push(n);
+        if n.bounds == target.bounds {
+            if n.class == target.class
+                && n.package == target.package
+                && n.text == target.text
+                && n.desc == target.desc
+            {
+                if exact.is_none() {
+                    *exact = Some(path.clone());
+                }
+            } else if any.is_none() {
+                *any = Some(path.clone());
+            }
+        }
+        for c in &n.children {
+            walk(c, target, path, exact, any);
+        }
+        path.pop();
+    }
+    let mut exact = None;
+    let mut any = None;
+    let mut path = Vec::new();
+    for r in roots {
+        walk(r, target, &mut path, &mut exact, &mut any);
+    }
+    exact.or(any).unwrap_or_default()
+}
+
+fn check_settings_toggle(n: &UiNode, front: Option<&str>) -> Result<(), String> {
+    if n.checkable && (n.package == "com.android.settings" || front == Some("com.android.settings")) {
+        return Err("deny_toggle: checkable control in com.android.settings".into());
+    }
+    Ok(())
+}
+
 fn check_deny(dev: &Device, a: &Action<'_>) -> Result<(), String> {
     let Action::Tap { x, y, node } = a else { return Ok(()) };
     let labels = deny_labels(dev);
@@ -466,8 +560,20 @@ fn check_deny(dev: &Device, a: &Action<'_>) -> Result<(), String> {
 
     if let Some(n) = node {
         check_node_labels(n, &labels)?;
-        if n.checkable && (n.package == "com.android.settings" || front.as_deref() == Some("com.android.settings")) {
-            return Err("deny_toggle: checkable control in com.android.settings".into());
+        check_settings_toggle(n, front.as_deref())?;
+        // The element press names a node from the fresh dump; find its path
+        // in the cached tree so a clickable ancestor's label/toggle is also
+        // checked (design section 6 rule 6).
+        if let Some(tree) = matching_tree(dev) {
+            let path = node_path_for(&tree.roots, n);
+            if let Some(clickable) = path.iter().rev().find(|c| c.clickable) {
+                check_node_labels(clickable, &labels)?;
+                check_settings_toggle(clickable, front.as_deref())?;
+            }
+            if let Some(&deepest) = path.last() {
+                check_node_labels(deepest, &labels)?;
+                check_settings_toggle(deepest, front.as_deref())?;
+            }
         }
         return Ok(());
     }
@@ -483,15 +589,9 @@ fn check_deny(dev: &Device, a: &Action<'_>) -> Result<(), String> {
     // The nearest clickable ancestor (or deepest itself if clickable).
     if let Some(clickable) = path.iter().rev().find(|n| n.clickable) {
         check_node_labels(clickable, &labels)?;
-        if clickable.checkable
-            && (clickable.package == "com.android.settings" || front.as_deref() == Some("com.android.settings"))
-        {
-            return Err("deny_toggle: checkable control in com.android.settings".into());
-        }
+        check_settings_toggle(clickable, front.as_deref())?;
     }
-    if deepest.checkable && (deepest.package == "com.android.settings" || front.as_deref() == Some("com.android.settings")) {
-        return Err("deny_toggle: checkable control in com.android.settings".into());
-    }
+    check_settings_toggle(deepest, front.as_deref())?;
     Ok(())
 }
 
@@ -599,16 +699,52 @@ mod tests {
 
     #[test]
     fn parses_keyguard_fixtures_for_android_10_11_and_14() {
-        let a10 = "WINDOW MANAGER POLICY STATE\n  mShowingLockscreen=true\n  mDreamingLockscreen=false\n";
+        // Real unlocked ColorOS/Android 10 (Oppo) output: none of the older
+        // keys are present, and showingAndNotOccluded is true while unlocked.
+        let oppo_a10 = "WINDOW MANAGER POLICY STATE (dumpsys window policy)
+    mKeyguardOccluded=false mKeyguardOccludedChanged=false mPendingKeyguardOccluded=false
+    mAllowLockscreenWhenOnDisplays=false mLockScreenTimeout=1800000 mLockScreenTimerActive=false
+    KeyguardServiceDelegate
+      showing=false
+      showingAndNotOccluded=true
+      inputRestricted=false
+      occluded=false
+      secure=true
+      dreaming=false
+      systemIsReady=true
+      deviceHasKeyguard=true
+      enabled=true
+      currentUser=-10000
+      bootCompleted=true
+      screenState=SCREEN_STATE_ON
+      interactiveState=INTERACTIVE_STATE_AWAKE
+      KeyguardStateMonitor
+        mIsShowing=false
+        mSimSecure=false
+        mInputRestricted=false
+        mTrusted=false
+        mCurrentUserId=0
+    mShowingDream=false mDreamingLockscreen=false mDreamingSleepToken=null
+    mStatusBar=Window{db642c7 u0 StatusBar} isStatusBarKeyguard=false
+";
         let a11 = "WINDOW MANAGER WINDOWS (dumpsys window windows)\n  mCurrentFocus=Window{a1 u0 com.android.launcher3/com.android.launcher3.uio.mLauncher}\n  isKeyguardShowing=true\n";
         let a14 = "WINDOW MANAGER STATE\n  mKeyguardShowing=true\n  mShowingLockscreen=false\n";
         let unlocked = "  mShowingLockscreen=false isStatusBarKeyguard=false\n  isKeyguardShowing=false\n  mDreamingLockscreen=false\n";
-        assert!(keyguard_showing(a10));
+        assert!(!keyguard_showing(oppo_a10));
         assert!(keyguard_showing(a11));
         assert!(keyguard_showing(a14));
         assert!(!keyguard_showing(unlocked));
         let dreaming = "mDreamingLockscreen=true\n";
         assert!(keyguard_showing(dreaming));
+        assert!(keyguard_showing("mStatusBar=Window{db642c7 u0 StatusBar} isStatusBarKeyguard=true\n"));
+        assert!(keyguard_showing("      KeyguardStateMonitor\n        mIsShowing=true\n"));
+        assert!(keyguard_showing(
+            "    KeyguardServiceDelegate\n      showing=true\n      showingAndNotOccluded=false\n"
+        ));
+        // showingAndNotOccluded alone is true even on the unlocked screen.
+        assert!(!keyguard_showing(
+            "    KeyguardServiceDelegate\n      showing=false\n      showingAndNotOccluded=true\n"
+        ));
     }
 
     #[test]

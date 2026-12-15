@@ -200,7 +200,7 @@ fn posts_taps_swipes_long_press_scroll_keys_and_text_via_adb_fallback() {
         .post(
             &[
                 PlannedEvent::MouseMove { x: 100.0, y: 200.0 },
-                PlannedEvent::Scroll { dx: 0, dy: -2 },
+                PlannedEvent::Scroll { dx: 0, dy: -80 },
             ],
             Mode::Drive,
             None,
@@ -288,4 +288,173 @@ fn safe_key_and_safe_text_inject_in_playground_fallback() {
     assert_eq!(freefall_android::input::safe_key(&dev, 4, 0), Ok("adb-input"));
     assert_eq!(freefall_android::input::safe_text(&dev, "a b"), Ok("adb-input"));
     assert_eq!(input_calls(&calls), vec!["input keyevent 4", "input text 'a%sb'"]);
+}
+
+#[test]
+fn scroll_pixels_convert_to_steps_and_both_paths_agree_on_direction() {
+    let (dev, calls) = make_device("input-scroll-sign", Policy::Playground);
+    scrcpy::force_adb_input(&dev);
+    let mut input = AndroidInput::new(dev.clone());
+
+    // 40 px = one step; positive DY scrolls down, which the fallback swipes
+    // upward (finger moves from y=200 to y=0).
+    let before = input_calls(&calls).len();
+    input
+        .post(
+            &[
+                PlannedEvent::MouseMove { x: 100.0, y: 200.0 },
+                PlannedEvent::Scroll { dx: 0, dy: 40 },
+            ],
+            Mode::Drive,
+            None,
+        )
+        .unwrap();
+    let scrolls: Vec<String> = input_calls(&calls).into_iter().skip(before).collect();
+    assert_eq!(scrolls, vec!["input swipe 100 200 100 0 200"]);
+
+    // Negative DY scrolls up: finger moves downward.
+    let before = input_calls(&calls).len();
+    input
+        .post(
+            &[
+                PlannedEvent::MouseMove { x: 100.0, y: 200.0 },
+                PlannedEvent::Scroll { dx: 0, dy: -40 },
+            ],
+            Mode::Drive,
+            None,
+        )
+        .unwrap();
+    let scrolls: Vec<String> = input_calls(&calls).into_iter().skip(before).collect();
+    assert_eq!(scrolls, vec!["input swipe 100 200 100 500 200"]);
+
+    // 400 px = 10 steps (not clamped to 10 notches of a different unit).
+    let before = input_calls(&calls).len();
+    input
+        .post(
+            &[
+                PlannedEvent::MouseMove { x: 100.0, y: 200.0 },
+                PlannedEvent::Scroll { dx: 0, dy: 400 },
+            ],
+            Mode::Drive,
+            None,
+        )
+        .unwrap();
+    let scrolls: Vec<String> = input_calls(&calls).into_iter().skip(before).collect();
+    assert_eq!(scrolls.len(), 10);
+    assert!(scrolls.iter().all(|s| s == "input swipe 100 200 100 0 200"), "{scrolls:?}");
+
+    // The scrcpy wire encoding uses the opposite vertical sign.
+    let msg = freefall_android::scrcpy::scroll_message(
+        100,
+        200,
+        640,
+        800,
+        0,
+        freefall_android::scrcpy::scroll_fixed(-1),
+    );
+    let bytes = freefall_android::scrcpy::encode(&msg).unwrap();
+    let vscroll = i16::from_be_bytes([bytes[15], bytes[16]]);
+    assert!(vscroll < 0, "downward scroll must send negative vscroll: {vscroll}");
+}
+
+#[test]
+fn double_click_checks_once_for_the_pair_and_delivers_both_taps() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let pngs = Arc::new((png_gray(640, 800, 100), png_gray(640, 800, 200)));
+    let gray = Arc::new(Mutex::new(100u8));
+    let g = gray.clone();
+    let p = pngs.clone();
+    let runner = Arc::new(Fake {
+        calls: calls.clone(),
+        f: Box::new(move |args: &[String]| {
+            if let Some(cmd) = shell_cmd(args) {
+                if cmd == "dumpsys window" {
+                    return Ok(unlocked_focus("com.example/.Main").into_bytes());
+                }
+                if cmd.starts_with("input tap") {
+                    // The first tap changes the screen; a second fresh-capture
+                    // check would refuse the second tap as stale.
+                    *g.lock().unwrap() = 200;
+                }
+                return Ok(Vec::new());
+            }
+            if exec_out_cmd(args) == Some("screencap -p") {
+                let current = *g.lock().unwrap();
+                return Ok(if current == 100 { p.0.clone() } else { p.1.clone() });
+            }
+            Ok(Vec::new())
+        }),
+    });
+    let cfg = DeviceConfig {
+        serial: "input-double".into(),
+        policy: Policy::Playground,
+        scrcpy_server: "/usr/share/scrcpy/scrcpy-server".into(),
+        scrcpy_version: "5.1".into(),
+        ..DeviceConfig::default()
+    };
+    let dev = Arc::new(Device {
+        name: "test".into(),
+        cfg,
+        adb: Adb::with_runner("input-double", runner),
+        binding: TargetBinding { pid: 1, start_time: 1 },
+        shared: Mutex::new(Shared {
+            size: (640, 800),
+            last_thumb: Some(Thumb { w: 80, h: 100, px: vec![100; 8000] }),
+            frame_map: None,
+            focus: Some("com.example/.Main".into()),
+            tree: None,
+            offline_since: None,
+        }),
+        boot_id: "boot".into(),
+    });
+    scrcpy::force_adb_input(&dev);
+    let mut input = AndroidInput::new(dev);
+    input
+        .post(
+            &[
+                PlannedEvent::MouseMove { x: 10.0, y: 11.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ],
+            Mode::Drive,
+            None,
+        )
+        .unwrap();
+    let taps: Vec<String> = input_calls(&calls).into_iter().filter(|c| c.starts_with("input tap")).collect();
+    assert_eq!(taps, vec!["input tap 10 11", "input tap 10 11"]);
+    let caps = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| exec_out_cmd(a) == Some("screencap -p"))
+        .count();
+    assert_eq!(caps, 1, "double click should check the fresh capture once for the pair");
+}
+
+#[test]
+fn adb_fallback_refuses_modifier_combinations() {
+    let (dev, calls) = make_device("input-modifiers", Policy::Playground);
+    scrcpy::force_adb_input(&dev);
+    let mut input = AndroidInput::new(dev.clone());
+    assert_eq!(
+        input.post(
+            &[
+                PlannedEvent::KeyDown { key: "shift".into() },
+                PlannedEvent::KeyDown { key: "a".into() },
+                PlannedEvent::KeyUp { key: "a".into() },
+                PlannedEvent::KeyUp { key: "shift".into() },
+            ],
+            Mode::Drive,
+            None,
+        ),
+        Err("unsupported_on_android".into())
+    );
+    assert!(input_calls(&calls).is_empty(), "{:?}", input_calls(&calls));
+    assert_eq!(
+        freefall_android::input::safe_key(&dev, 8, freefall_android::keys::meta::SHIFT),
+        Err("unsupported_on_android".into())
+    );
+    assert!(input_calls(&calls).is_empty());
 }

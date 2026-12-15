@@ -464,6 +464,104 @@ fn fresh_capture_checks_focus_and_thumbnail_and_updates_shared_on_refusal() {
 }
 
 #[test]
+fn keyguard_accepts_real_oppo_android_10_state_and_true_tokens() {
+    let unlocked_oppo = "WINDOW MANAGER POLICY STATE\n    KeyguardServiceDelegate\n      showing=false\n      showingAndNotOccluded=true\n      KeyguardStateMonitor\n        mIsShowing=false\n    mShowingDream=false mDreamingLockscreen=false\n    mStatusBar=Window{db642c7 u0 StatusBar} isStatusBarKeyguard=false\n";
+    let locked_fixtures = [
+        "    KeyguardServiceDelegate\n      showing=true\n      showingAndNotOccluded=true\n",
+        "    KeyguardServiceDelegate\n      showing=false\n      KeyguardStateMonitor\n        mIsShowing=true\n",
+        "    mStatusBar=Window{db642c7 u0 StatusBar} isStatusBarKeyguard=true\n",
+    ];
+    let (adb, _calls) = fake_adb("s-oppo-unlocked", |args| {
+        if shell_cmd(args) == Some("dumpsys window") {
+            return Ok(unlocked_oppo.as_bytes().to_vec());
+        }
+        Ok(Vec::new())
+    });
+    let dev = make_device("s-oppo-unlocked", Policy::Playground, adb);
+    assert_eq!(
+        safety::check(&dev, &Action::Open { package: "com.android.settings" }),
+        Ok(())
+    );
+    for (i, fixture) in locked_fixtures.iter().enumerate() {
+        let serial = format!("s-oppo-locked-{i}");
+        let fx = fixture.to_string();
+        let (adb, _calls) = fake_adb(&serial, move |args| {
+            if shell_cmd(args) == Some("dumpsys window") {
+                return Ok(fx.as_bytes().to_vec());
+            }
+            Ok(Vec::new())
+        });
+        let dev = make_device(&serial, Policy::Playground, adb);
+        assert_eq!(
+            safety::check(&dev, &Action::Open { package: "com.android.settings" }),
+            Err("keyguard_refused".into()),
+            "{fixture}"
+        );
+        assert_eq!(safety::check(&dev, &Action::Key { code: 3 }), Ok(()), "{fixture}");
+        assert_eq!(safety::check(&dev, &Action::Key { code: 29 }), Err("keyguard_refused".into()), "{fixture}");
+    }
+}
+
+#[test]
+fn element_press_checks_clickable_ancestor_label_and_settings_toggle() {
+    let (dev, _calls) = seeded_device("s-node-ancestor", Policy::Playground, "com.example/.Main", 100, |_| None);
+    let child = UiNode {
+        class: "ImageView".into(),
+        package: "com.example".into(),
+        bounds: [20, 20, 80, 80],
+        ..UiNode::default()
+    };
+    let parent = UiNode {
+        desc: "Send".into(),
+        package: "com.example".into(),
+        bounds: [0, 0, 600, 600],
+        clickable: true,
+        children: vec![child.clone()],
+        ..UiNode::default()
+    };
+    let thumb = uniform_thumb(640, 800, 100);
+    let focus = "com.example/.Main";
+    let fp = fingerprint(focus, &thumb);
+    {
+        let mut sh = dev.shared.lock().unwrap();
+        sh.last_thumb = Some(thumb.clone());
+        sh.focus = Some(focus.into());
+        sh.tree = Some(CachedTree {
+            fingerprint: fp,
+            focus: focus.into(),
+            at: std::time::Instant::now(),
+            roots: vec![parent],
+        });
+    }
+    assert_eq!(
+        safety::check(&dev, &Action::Tap { x: 50, y: 50, node: Some(&child) }),
+        Err("deny_label: \"Send\"".into())
+    );
+
+    let settings_parent = UiNode {
+        package: "com.android.settings".into(),
+        bounds: [0, 0, 600, 600],
+        clickable: true,
+        checkable: true,
+        children: vec![child.clone()],
+        ..UiNode::default()
+    };
+    {
+        let mut sh = dev.shared.lock().unwrap();
+        sh.tree = Some(CachedTree {
+            fingerprint: fp,
+            focus: focus.into(),
+            at: std::time::Instant::now(),
+            roots: vec![settings_parent],
+        });
+    }
+    assert_eq!(
+        safety::check(&dev, &Action::Tap { x: 50, y: 50, node: Some(&child) }),
+        Err("deny_toggle: checkable control in com.android.settings".into())
+    );
+}
+
+#[test]
 fn navigation_policy_and_toggle_refusals_use_the_documented_messages() {
     let serial = "s-msg-nav";
     let media = Arc::new(Mutex::new(false));

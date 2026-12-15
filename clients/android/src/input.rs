@@ -19,7 +19,8 @@ const SWIPE_MS: u64 = 300;
 const LONG_PRESS_MS: u64 = 600;
 const DOUBLE_TAP_MS: u64 = 80;
 const MOVE_INTERVAL_MS: u64 = 16;
-const MAX_SCROLL_NOTCHES: i64 = 10;
+const SCROLL_PX_PER_STEP: i64 = 40;
+const MAX_SCROLL_STEPS: i64 = 1000;
 const FALLBACK_SCROLL_PX: i32 = 300;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -186,19 +187,26 @@ fn inject_swipe(dev: &Device, from: (i32, i32), to: (i32, i32), ms: u64) -> Resu
     Ok("scrcpy")
 }
 
+fn adb_keyevent_meta(dev: &Device, code: u32, meta: u32) -> Result<(), String> {
+    if meta != 0 {
+        return Err("unsupported_on_android".into());
+    }
+    adb_keyevent(dev, code)
+}
+
 fn inject_key_press(dev: &Device, keycode: u32, meta: u32) -> Result<&'static str, String> {
     if scrcpy::is_fallback(dev) {
-        adb_keyevent(dev, keycode)?;
+        adb_keyevent_meta(dev, keycode, meta)?;
         return Ok("adb-input");
     }
     let down = scrcpy::keycode_message(scrcpy::ACTION_DOWN, keycode, 0, meta);
     if !scrcpy::send(dev, &down)? {
-        adb_keyevent(dev, keycode)?;
+        adb_keyevent_meta(dev, keycode, meta)?;
         return Ok("adb-input");
     }
     let up = scrcpy::keycode_message(scrcpy::ACTION_UP, keycode, 0, meta);
     if !scrcpy::send(dev, &up)? {
-        adb_keyevent(dev, keycode)?;
+        adb_keyevent_meta(dev, keycode, meta)?;
         return Ok("adb-input");
     }
     Ok("scrcpy")
@@ -269,45 +277,74 @@ fn inject_text(dev: &Device, text: &str) -> Result<&'static str, String> {
     }
 }
 
-fn notches(d: i64) -> i64 {
-    d.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES)
+/// Pixels per wheel step, matching Linux `scroll_steps`: 40 px per line.
+/// A non-zero delta moves at least one step and more than 1000 steps is an
+/// error.
+pub fn scroll_steps(px: i64) -> Result<i64, String> {
+    if px == 0 {
+        return Ok(0);
+    }
+    let steps = (px as f64 / SCROLL_PX_PER_STEP as f64).round() as i64;
+    let steps = if steps == 0 { px.signum() } else { steps };
+    if !(-MAX_SCROLL_STEPS..=MAX_SCROLL_STEPS).contains(&steps) {
+        return Err("bad_command: scroll distance too large".into());
+    }
+    Ok(steps)
+}
+
+fn adb_scroll(dev: &Device, x: i32, y: i32, nx: i64, ny: i64) -> Result<(), String> {
+    let (sw, sh) = dev.shared.lock().unwrap_or_else(|e| e.into_inner()).size;
+    let (cw, ch) = (if sw > 0 { sw as i32 } else { 2000 }, if sh > 0 { sh as i32 } else { 2000 });
+    for _ in 0..nx.abs() {
+        let dir: i32 = nx.signum() as i32;
+        let end_x = (x - dir * FALLBACK_SCROLL_PX).clamp(0, cw - 1);
+        adb_swipe(dev, (x, y), (end_x, y), 200)?;
+    }
+    for _ in 0..ny.abs() {
+        let dir: i32 = ny.signum() as i32;
+        let end_y = (y - dir * FALLBACK_SCROLL_PX).clamp(0, ch - 1);
+        adb_swipe(dev, (x, y), (x, end_y), 200)?;
+    }
+    Ok(())
+}
+
+fn scrcpy_scroll_event(x: i32, y: i32, w: u16, h: u16, h_steps: i64, v_steps: i64) -> ControlMessage {
+    // Positive v_steps means scroll down; Android's positive AXIS_VSCROLL
+    // scrolls up, so the wire value is negated. Horizontal positive means
+    // scroll right.
+    scrcpy::scroll_message(x, y, w, h, scrcpy::scroll_fixed(h_steps), scrcpy::scroll_fixed(-v_steps))
 }
 
 fn inject_scroll(dev: &Device, x: i32, y: i32, dx: i64, dy: i64) -> Result<&'static str, String> {
-    let nx = notches(dx);
-    let ny = notches(dy);
+    let nx = scroll_steps(dx)?;
+    let ny = scroll_steps(dy)?;
     if nx == 0 && ny == 0 {
         return Ok(if scrcpy::is_fallback(dev) { "adb-input" } else { "scrcpy" });
     }
     if scrcpy::is_fallback(dev) {
-        let (sw, sh) = dev.shared.lock().unwrap_or_else(|e| e.into_inner()).size;
-        let (cw, ch) = (if sw > 0 { sw as i32 } else { 2000 }, if sh > 0 { sh as i32 } else { 2000 });
-        for _ in 0..nx.abs() {
-            let dir: i32 = nx.signum() as i32;
-            let end_x = (x - dir * FALLBACK_SCROLL_PX).clamp(0, cw - 1);
-            adb_swipe(dev, (x, y), (end_x, y), 200)?;
-        }
-        for _ in 0..ny.abs() {
-            let dir: i32 = ny.signum() as i32;
-            let end_y = (y - dir * FALLBACK_SCROLL_PX).clamp(0, ch - 1);
-            adb_swipe(dev, (x, y), (x, end_y), 200)?;
-        }
+        adb_scroll(dev, x, y, nx, ny)?;
         return Ok("adb-input");
     }
     let (w, h) = screen_size(dev)?;
-    let hstep = if nx > 0 { scrcpy::SCROLL_ONE } else { -scrcpy::SCROLL_ONE };
-    let vstep = if ny > 0 { scrcpy::SCROLL_ONE } else { -scrcpy::SCROLL_ONE };
-    for _ in 0..nx.abs() {
-        let msg = scrcpy::scroll_message(x, y, w, h, hstep, 0);
+    let mut rem_x = nx;
+    while rem_x != 0 {
+        let chunk = rem_x.clamp(-scrcpy::SCROLL_UNITS_PER_EVENT, scrcpy::SCROLL_UNITS_PER_EVENT);
+        let msg = scrcpy_scroll_event(x, y, w, h, chunk, 0);
         if !scrcpy::send(dev, &msg)? {
-            return inject_scroll(dev, x, y, nx, ny);
+            adb_scroll(dev, x, y, rem_x, ny)?;
+            return Ok("adb-input");
         }
+        rem_x -= chunk;
     }
-    for _ in 0..ny.abs() {
-        let msg = scrcpy::scroll_message(x, y, w, h, 0, vstep);
+    let mut rem_y = ny;
+    while rem_y != 0 {
+        let chunk = rem_y.clamp(-scrcpy::SCROLL_UNITS_PER_EVENT, scrcpy::SCROLL_UNITS_PER_EVENT);
+        let msg = scrcpy_scroll_event(x, y, w, h, 0, chunk);
         if !scrcpy::send(dev, &msg)? {
-            return inject_scroll(dev, x, y, nx, ny);
+            adb_scroll(dev, x, y, 0, rem_y)?;
+            return Ok("adb-input");
         }
+        rem_y -= chunk;
     }
     Ok("scrcpy")
 }
@@ -375,24 +412,32 @@ impl Input for AndroidInput {
         for g in gestures {
             let v: &'static str = match g {
                 Gesture::Tap { x, y, long } => {
-                    if let Some((at, pos)) = last_tap
-                        && !long
-                        && near(pos, (x, y))
-                    {
+                    let want = Duration::from_millis(DOUBLE_TAP_MS);
+                    let paired = !long
+                        && last_tap.is_some_and(|(at, pos)| near(pos, (x, y)) && at.elapsed() < want);
+                    if paired {
+                        // The first tap of the pair passed every safety check;
+                        // the second runs within 80 ms, before the first tap's
+                        // effect can be captured. Checking it again would wait
+                        // for a fresh screencap and usually refuse it as stale.
+                        let at = last_tap.map(|(at, _)| at).unwrap_or_else(Instant::now);
                         let elapsed = at.elapsed();
-                        let want = Duration::from_millis(DOUBLE_TAP_MS);
                         if elapsed < want {
                             std::thread::sleep(want - elapsed);
                         }
-                    }
-                    let v = if long {
-                        safety::check(dev, &Action::Tap { x, y, node: None })?;
-                        inject_tap(dev, x, y, true)?
+                        let v = inject_tap(dev, x, y, false)?;
+                        last_tap = Some((Instant::now(), (x, y)));
+                        v
                     } else {
-                        safe_tap(dev, x, y, None)?
-                    };
-                    last_tap = Some((Instant::now(), (x, y)));
-                    v
+                        let v = if long {
+                            safety::check(dev, &Action::Tap { x, y, node: None })?;
+                            inject_tap(dev, x, y, true)?
+                        } else {
+                            safe_tap(dev, x, y, None)?
+                        };
+                        last_tap = if long { None } else { Some((Instant::now(), (x, y))) };
+                        v
+                    }
                 }
                 Gesture::Swipe { from, to, ms } => {
                     last_tap = None;
@@ -435,26 +480,25 @@ impl AndroidInput {
     fn key_down(&mut self, k: Key) -> Result<&'static str, String> {
         let dev = self.dev.as_ref();
         if scrcpy::is_fallback(dev) {
-            if !k.modifier {
-                adb_keyevent(dev, k.code)?;
+            if k.modifier || k.meta != 0 || self.held_meta != 0 {
+                return Err("unsupported_on_android".into());
             }
-            if k.modifier {
-                self.held_meta |= k.meta;
-            }
+            adb_keyevent(dev, k.code)?;
             return Ok("adb-input");
         }
         let meta = self.held_meta | k.meta;
         let msg = scrcpy::keycode_message(scrcpy::ACTION_DOWN, k.code, 0, meta);
         let sent = scrcpy::send(dev, &msg)?;
-        if k.modifier {
-            self.held_meta = meta;
-        }
         if sent {
+            if k.modifier {
+                self.held_meta = meta;
+            }
             Ok("scrcpy")
         } else {
-            if !k.modifier {
-                adb_keyevent(dev, k.code)?;
+            if k.modifier || meta != 0 || self.held_meta != 0 {
+                return Err("unsupported_on_android".into());
             }
+            adb_keyevent(dev, k.code)?;
             Ok("adb-input")
         }
     }
@@ -463,8 +507,8 @@ impl AndroidInput {
         let dev = self.dev.as_ref();
         let meta = self.held_meta | k.meta;
         if scrcpy::is_fallback(dev) {
-            if k.modifier {
-                self.held_meta &= !k.meta;
+            if k.modifier || k.meta != 0 || self.held_meta != 0 {
+                return Err("unsupported_on_android".into());
             }
             return Ok("adb-input");
         }
@@ -556,10 +600,39 @@ mod tests {
     }
 
     #[test]
-    fn clamps_scroll_notches() {
-        assert_eq!(notches(0), 0);
-        assert_eq!(notches(3), 3);
-        assert_eq!(notches(-99), -10);
-        assert_eq!(notches(99), 10);
+    fn converts_scroll_pixels_to_steps_like_linux() {
+        assert_eq!(scroll_steps(0), Ok(0));
+        assert_eq!(scroll_steps(1), Ok(1));
+        assert_eq!(scroll_steps(-1), Ok(-1));
+        assert_eq!(scroll_steps(19), Ok(1));
+        assert_eq!(scroll_steps(20), Ok(1));
+        assert_eq!(scroll_steps(40), Ok(1));
+        assert_eq!(scroll_steps(60), Ok(2));
+        assert_eq!(scroll_steps(400), Ok(10));
+        assert_eq!(scroll_steps(-400), Ok(-10));
+        assert_eq!(scroll_steps(40 * 1000), Ok(1000));
+        assert_eq!(
+            scroll_steps(40 * 1001),
+            Err("bad_command: scroll distance too large".into())
+        );
+        assert_eq!(
+            scroll_steps(-40 * 1001),
+            Err("bad_command: scroll distance too large".into())
+        );
+    }
+
+    #[test]
+    fn scrcpy_scroll_sign_is_negative_for_downward_pixels() {
+        let down = scroll_steps(40).unwrap();
+        let msg = scrcpy_scroll_event(10, 20, 640, 800, 0, down);
+        let bytes = scrcpy::encode(&msg).unwrap();
+        let vscroll = i16::from_be_bytes([bytes[15], bytes[16]]);
+        assert_eq!(vscroll, -scrcpy::SCROLL_ONE);
+
+        let up = scroll_steps(-400).unwrap();
+        let msg = scrcpy_scroll_event(10, 20, 640, 800, 0, up);
+        let bytes = scrcpy::encode(&msg).unwrap();
+        let vscroll = i16::from_be_bytes([bytes[15], bytes[16]]);
+        assert_eq!(vscroll, scrcpy::scroll_fixed(10));
     }
 }

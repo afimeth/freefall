@@ -36,7 +36,34 @@ const ALIASES: &[Alias] = &[
     },
     Alias { names: &["browser", "chrome"], packages: &["com.android.chrome", "org.lineageos.jelly"] },
     Alias {
-        names: &["camera", "gallery", "youtube", "smarttube", "play store", "playstore", "play_store"],
+        names: &["camera"],
+        packages: &[
+            "com.android.camera2",
+            "com.android.camera",
+            "com.oppo.camera",
+            "org.lineageos.aperture",
+            "org.lineageos.snap",
+            "com.sec.android.app.camera",
+        ],
+    },
+    Alias {
+        names: &["gallery"],
+        packages: &["com.google.android.apps.photos", "com.coloros.gallery3d", "com.android.gallery3d"],
+    },
+    Alias {
+        names: &["youtube"],
+        packages: &["com.google.android.youtube", "com.google.android.youtube.tv"],
+    },
+    Alias {
+        names: &["smarttube"],
+        packages: &[
+            "org.smarttube.stable",
+            "com.teamsmart.videomanager.tv",
+            "com.liskovsoft.smarttubetv.beta",
+        ],
+    },
+    Alias {
+        names: &["play store", "playstore", "play_store"],
         packages: &["com.android.vending"],
     },
 ];
@@ -157,6 +184,7 @@ fn resolve_activity(dev: &Device, pkg: &str) -> Result<String, String> {
 /// Resolve and launch an app on the thread-local current device.
 pub fn open_app(name: &str) -> Result<&'static str, String> {
     let dev = crate::device::current().ok_or_else(|| "no_current_device".to_string())?;
+    safety::check_open_allowed_up_front(&dev)?;
     let pkg = resolve_package(&dev, name)?;
     safety::check(&dev, &Action::Open { package: &pkg })?;
     if let Some(focus) = dev.adb.focus()?
@@ -203,7 +231,32 @@ mod tests {
         assert_eq!(alias_candidates("browser"), alias_candidates("chrome"));
         assert_eq!(alias_candidates("browser").unwrap(), &["com.android.chrome", "org.lineageos.jelly"]);
         assert_eq!(alias_candidates("play store"), Some(&["com.android.vending"][..]));
-        assert!(alias_candidates("youtube").unwrap().contains(&"com.android.vending"));
+        assert_eq!(
+            alias_candidates("camera").unwrap(),
+            &[
+                "com.android.camera2",
+                "com.android.camera",
+                "com.oppo.camera",
+                "org.lineageos.aperture",
+                "org.lineageos.snap",
+                "com.sec.android.app.camera",
+            ]
+        );
+        assert_eq!(
+            alias_candidates("gallery").unwrap(),
+            &["com.google.android.apps.photos", "com.coloros.gallery3d", "com.android.gallery3d"]
+        );
+        assert_eq!(
+            alias_candidates("youtube").unwrap(),
+            &["com.google.android.youtube", "com.google.android.youtube.tv"]
+        );
+        assert_eq!(
+            alias_candidates("smarttube").unwrap(),
+            &["org.smarttube.stable", "com.teamsmart.videomanager.tv", "com.liskovsoft.smarttubetv.beta"]
+        );
+        for name in ["camera", "gallery", "youtube", "smarttube"] {
+            assert!(!alias_candidates(name).unwrap().contains(&"com.android.vending"), "{name}");
+        }
         assert_eq!(alias_candidates("nope"), None);
     }
 

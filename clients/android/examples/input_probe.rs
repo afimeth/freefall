@@ -39,6 +39,7 @@ impl Drop for StopAll {
     }
 }
 
+#[derive(Debug)]
 struct Opts {
     serial: String,
     policy: Policy,
@@ -52,7 +53,14 @@ struct Opts {
 fn usage() -> &'static str {
     "usage: input_probe --serial SERIAL [--policy observe|nav-only|harmless|playground] \
      [--open-allow pkg,pkg] [--scrcpy-server PATH] [--scrcpy-version 5.1] \
-     [--adb PATH] -- \"open Settings\" \"key home\" ..."
+     [--adb PATH] -- \"open Settings\" \"key home\" ...\n\
+     --policy defaults to observe and is required for input steps"
+}
+
+fn step_is_input(step: &str) -> bool {
+    let step = step.trim();
+    let (verb, _) = step.split_once(char::is_whitespace).unwrap_or((step, ""));
+    !matches!(verb, "focus" | "wait")
 }
 
 fn parse_policy(s: &str) -> Result<Policy, String> {
@@ -66,16 +74,21 @@ fn parse_policy(s: &str) -> Result<Policy, String> {
 }
 
 fn parse_args() -> Result<Opts, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Opts, String> {
     let mut opts = Opts {
         serial: String::new(),
-        policy: Policy::Playground,
+        policy: Policy::Observe,
         open_allow: Vec::new(),
         scrcpy_server: "/usr/share/scrcpy/scrcpy-server".into(),
         scrcpy_version: "5.1".into(),
         adb_bin: "/usr/bin/adb".into(),
         steps: Vec::new(),
     };
-    let mut args = std::env::args().skip(1);
+    let mut policy_explicit = false;
+    let mut args = args;
     let mut after_dashdash = false;
     while let Some(arg) = args.next() {
         if after_dashdash {
@@ -91,7 +104,10 @@ fn parse_args() -> Result<Opts, String> {
         };
         match arg.as_str() {
             "--serial" => opts.serial = value("--serial")?,
-            "--policy" => opts.policy = parse_policy(&value("--policy")?)?,
+            "--policy" => {
+                opts.policy = parse_policy(&value("--policy")?)?;
+                policy_explicit = true;
+            }
             "--open-allow" => {
                 opts.open_allow = value("--open-allow")?
                     .split(',')
@@ -113,6 +129,9 @@ fn parse_args() -> Result<Opts, String> {
     }
     if opts.steps.is_empty() {
         return Err(format!("no steps given\n{}", usage()));
+    }
+    if !policy_explicit && opts.steps.iter().any(|s| step_is_input(s)) {
+        return Err(format!("missing --policy: input steps need an explicit --policy\n{}", usage()));
     }
     Ok(opts)
 }
@@ -253,6 +272,38 @@ fn parse_nums<T: std::str::FromStr>(rest: &str) -> Result<Vec<T>, String> {
     rest.split_whitespace()
         .map(|t| t.parse::<T>().map_err(|_| format!("bad number {t}")))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> impl Iterator<Item = String> {
+        list.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn defaults_to_observe_and_requires_explicit_policy_for_input() {
+        let err = parse_args_from(args(&["--serial", "s", "--", "tap 1 2"])).unwrap_err();
+        assert!(err.contains("missing --policy"), "{err}");
+        let err = parse_args_from(args(&["--serial", "s", "--", "open Settings"])).unwrap_err();
+        assert!(err.contains("missing --policy"), "{err}");
+
+        let read_only = parse_args_from(args(&["--serial", "s", "--", "focus"])).unwrap();
+        assert_eq!(read_only.policy, Policy::Observe);
+
+        let explicit = parse_args_from(args(&[
+            "--serial",
+            "s",
+            "--policy",
+            "playground",
+            "--",
+            "tap 1 2",
+        ]))
+        .unwrap();
+        assert_eq!(explicit.policy, Policy::Playground);
+        assert_eq!(explicit.steps, vec!["tap 1 2"]);
+    }
 }
 
 fn main() -> ExitCode {

@@ -10,7 +10,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::device::Device;
@@ -34,9 +34,31 @@ pub const ACTION_MOVE: u8 = 2;
 pub const POINTER_GENERIC: u64 = 0xffff_ffff_ffff_fffe;
 pub const PRESSURE_DOWN: u16 = 0xffff;
 pub const PRESSURE_UP: u16 = 0;
-/// Fixed-point 1.0 for scroll events.
-pub const SCROLL_ONE: i16 = 0x7fff;
+/// Fixed-point value for one scroll wheel unit.
+///
+/// scrcpy 5.1's control_msg.c accepts hscroll/vscroll in [-16, 16] wheel
+/// units and normalizes them to i16 fixed point by dividing by 16 (then
+/// multiplying by 2^15), so one unit is 0x7fff / 16, i.e. 0x0800.
+pub const SCROLL_ONE: i16 = 0x0800;
+/// Maximum number of wheel units scrcpy accepts in one scroll event.
+pub const SCROLL_UNITS_PER_EVENT: i64 = 16;
 pub const MAX_TEXT_BYTES: usize = 300;
+/// SET_CLIPBOARD payload cap: scrcpy's 256 KiB message limit minus the
+/// 1-byte type, 8-byte sequence, 1-byte paste flag and 4-byte length.
+pub const MAX_CLIPBOARD_BYTES: usize = (1 << 18) - 14;
+
+/// Encode a number of scroll wheel units as scrcpy's i16 fixed point.
+/// Values beyond scrcpy's [-16, 16] range saturate to that range.
+pub fn scroll_fixed(steps: i64) -> i16 {
+    let s = steps.clamp(-SCROLL_UNITS_PER_EVENT, SCROLL_UNITS_PER_EVENT);
+    if s == SCROLL_UNITS_PER_EVENT {
+        i16::MAX
+    } else if s == -SCROLL_UNITS_PER_EVENT {
+        i16::MIN
+    } else {
+        (s * i64::from(SCROLL_ONE)) as i16
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlMessage {
@@ -131,6 +153,9 @@ pub fn encode(msg: &ControlMessage) -> Result<Vec<u8>, String> {
             put_u32(&mut out, *buttons);
         }
         ControlMessage::Clipboard { sequence, paste, text } => {
+            if text.len() > MAX_CLIPBOARD_BYTES {
+                return Err("text_unsupported".into());
+            }
             out.push(SET_CLIPBOARD);
             put_u64(&mut out, *sequence);
             out.push(u8::from(*paste));
@@ -226,16 +251,31 @@ struct DeviceState {
     clipboard_seq: u64,
 }
 
-static STATES: OnceLock<Mutex<HashMap<String, DeviceState>>> = OnceLock::new();
+type StateMap = Mutex<HashMap<String, Arc<Mutex<DeviceState>>>>;
+static STATES: OnceLock<StateMap> = OnceLock::new();
 static SCID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn states() -> &'static Mutex<HashMap<String, DeviceState>> {
+fn states() -> &'static StateMap {
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn with_states<R>(f: impl FnOnce(&mut HashMap<String, DeviceState>) -> R) -> R {
-    let mut guard = states().lock().unwrap_or_else(|e| e.into_inner());
-    f(&mut guard)
+/// Per-device state slot. The global map lock is only taken to look up or
+/// create the slot; all device I/O happens under the per-device lock.
+fn device_slot(serial: &str) -> Arc<Mutex<DeviceState>> {
+    let mut map = states().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(serial.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(DeviceState::default())))
+        .clone()
+}
+
+fn existing_slot(serial: &str) -> Option<Arc<Mutex<DeviceState>>> {
+    states().lock().unwrap_or_else(|e| e.into_inner()).get(serial).cloned()
+}
+
+fn with_device<R>(serial: &str, f: impl FnOnce(&mut DeviceState) -> R) -> R {
+    let slot = device_slot(serial);
+    let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut st)
 }
 
 fn random_scid(serial: &str) -> String {
@@ -279,21 +319,19 @@ fn stop_server(mut server: ServerHandle) {
 fn spawn_watchdog(serial: String, generation: u64) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
-        let mut expired: Option<ServerHandle> = None;
-        let alive = with_states(|map| {
-            let Some(st) = map.get_mut(&serial) else { return false };
+        let Some(slot) = existing_slot(&serial) else { return };
+        let expired: Option<ServerHandle> = {
+            let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
             if st.generation != generation {
-                return false;
+                return;
             }
-            let Some(server) = st.server.as_ref() else { return false };
+            let Some(server) = st.server.as_ref() else { return };
             if server.last_used.elapsed() >= IDLE_TIMEOUT {
-                expired = st.server.take();
+                st.server.take()
+            } else {
+                None
             }
-            true
-        });
-        if !alive {
-            return;
-        }
+        };
         if let Some(server) = expired {
             stop_server(server);
             return;
@@ -301,21 +339,47 @@ fn spawn_watchdog(serial: String, generation: u64) {
     });
 }
 
-fn start_server(dev: &Device) -> Result<ServerHandle, String> {
+enum StartError {
+    Version(String),
+    Unavailable(String),
+}
+
+impl StartError {
+    fn is_version(&self) -> bool {
+        matches!(self, StartError::Version(_))
+    }
+    fn into_message(self) -> String {
+        match self {
+            StartError::Version(e) | StartError::Unavailable(e) => e,
+        }
+    }
+}
+
+fn stderr_is_version_mismatch(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    s.contains("does not match the client") || (s.contains("server version") && s.contains("client"))
+}
+
+fn start_server(dev: &Device) -> Result<ServerHandle, StartError> {
     let version = dev.cfg.scrcpy_version.as_str();
     if !valid_version(version) {
-        return Err("input_unavailable: scrcpy version".into());
+        return Err(StartError::Version("input_unavailable: scrcpy version".into()));
     }
     let serial = dev.adb.serial().to_string();
     let scid = random_scid(&serial);
-    let port = free_port()?;
-    dev.adb.push(Path::new(&dev.cfg.scrcpy_server), REMOTE_SERVER)?;
+    let port = free_port().map_err(StartError::Unavailable)?;
+    dev.adb
+        .push(Path::new(&dev.cfg.scrcpy_server), REMOTE_SERVER)
+        .map_err(StartError::Unavailable)?;
     let cmd = server_shell_command(version, &scid);
-    let mut child = dev.adb.spawn_shell(&cmd)?;
+    let stderr_path = format!("/data/local/tmp/scrcpy-{scid}.err");
+    let shell_cmd = format!("{cmd} 2>{stderr_path}");
+    let mut child = dev.adb.spawn_shell(&shell_cmd).map_err(StartError::Unavailable)?;
     if let Err(e) = dev.adb.forward(port, &format!("localabstract:scrcpy_{scid}")) {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(e);
+        let _ = dev.adb.shell(&format!("rm -f {stderr_path}"), Duration::from_secs(2));
+        return Err(StartError::Unavailable(e));
     }
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -370,40 +434,83 @@ fn start_server(dev: &Device) -> Result<ServerHandle, String> {
         let _ = child.kill();
         let _ = child.wait();
         let _ = dev.adb.forward_remove(port);
-        if exited {
-            return Err("input_unavailable: scrcpy version".into());
+        let stderr = if exited {
+            dev.adb
+                .shell(&format!("cat {stderr_path}"), Duration::from_secs(2))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let _ = dev.adb.shell(&format!("rm -f {stderr_path}"), Duration::from_secs(2));
+        if exited && stderr_is_version_mismatch(&stderr) {
+            return Err(StartError::Version("input_unavailable: scrcpy version".into()));
         }
-        return Err("input_unavailable: scrcpy server did not start".into());
+        if exited {
+            return Err(StartError::Unavailable("input_unavailable: scrcpy server exited".into()));
+        }
+        return Err(StartError::Unavailable("input_unavailable: scrcpy server did not start".into()));
     };
+    let _ = dev.adb.shell(&format!("rm -f {stderr_path}"), Duration::from_secs(2));
     Ok(ServerHandle { child, stream, port, adb: dev.adb.clone(), last_used: Instant::now() })
 }
 
 /// Whether this device is in the session-wide adb-input fallback mode.
 pub fn is_fallback(dev: &Device) -> bool {
     let serial = dev.adb.serial().to_string();
-    with_states(|map| map.get(&serial).is_some_and(|s| s.fallback))
+    let Some(slot) = existing_slot(&serial) else { return false };
+    let st = slot.lock().unwrap_or_else(|e| e.into_inner());
+    st.fallback
 }
 
-/// Send one control message. `Ok(true)` means scrcpy sent it; `Ok(false)`
-/// means the device is now in adb-input fallback mode; `Err` is an initial
-/// startup failure (for example a version mismatch).
-pub fn send(dev: &Device, msg: &ControlMessage) -> Result<bool, String> {
-    let bytes = encode(msg)?;
-    let serial = dev.adb.serial().to_string();
-    let mut guard = states().lock().unwrap_or_else(|e| e.into_inner());
-    let st = guard.entry(serial.clone()).or_default();
+fn try_send_locked(dev: &Device, serial: &str, st: &mut DeviceState, bytes: &[u8]) -> Result<bool, String> {
     if st.fallback {
         return Ok(false);
     }
     if st.server.is_none() {
-        let server = start_server(dev)?;
-        st.generation += 1;
-        let generation = st.generation;
-        st.server = Some(server);
-        spawn_watchdog(serial.clone(), generation);
+        match start_server(dev) {
+            Ok(mut server) => {
+                if write_server(&mut server, bytes) {
+                    st.generation += 1;
+                    let generation = st.generation;
+                    st.server = Some(server);
+                    spawn_watchdog(serial.to_string(), generation);
+                    return Ok(true);
+                }
+                stop_server(server);
+                // Startup succeeded but the socket broke on the first write:
+                // fall through to the single restart attempt below.
+            }
+            Err(e) => {
+                if e.is_version() {
+                    return Err(e.into_message());
+                }
+                if !st.restarted {
+                    st.restarted = true;
+                    match start_server(dev) {
+                        Ok(mut server) => {
+                            if write_server(&mut server, bytes) {
+                                st.generation += 1;
+                                let generation = st.generation;
+                                st.server = Some(server);
+                                spawn_watchdog(serial.to_string(), generation);
+                                return Ok(true);
+                            }
+                            stop_server(server);
+                        }
+                        Err(e) => {
+                            if e.is_version() {
+                                return Err(e.into_message());
+                            }
+                        }
+                    }
+                }
+                st.fallback = true;
+                return Ok(false);
+            }
+        }
     }
     if let Some(server) = st.server.as_mut()
-        && write_server(server, &bytes)
+        && write_server(server, bytes)
     {
         return Ok(true);
     }
@@ -413,26 +520,43 @@ pub fn send(dev: &Device, msg: &ControlMessage) -> Result<bool, String> {
     }
     if !st.restarted {
         st.restarted = true;
-        if let Ok(mut server) = start_server(dev) {
-            if write_server(&mut server, &bytes) {
-                st.generation += 1;
-                let generation = st.generation;
-                st.server = Some(server);
-                spawn_watchdog(serial, generation);
-                return Ok(true);
+        match start_server(dev) {
+            Ok(mut server) => {
+                if write_server(&mut server, bytes) {
+                    st.generation += 1;
+                    let generation = st.generation;
+                    st.server = Some(server);
+                    spawn_watchdog(serial.to_string(), generation);
+                    return Ok(true);
+                }
+                stop_server(server);
             }
-            stop_server(server);
+            Err(e) => {
+                if e.is_version() {
+                    return Err(e.into_message());
+                }
+            }
         }
     }
     st.fallback = true;
     Ok(false)
 }
 
+/// Send one control message. `Ok(true)` means scrcpy sent it; `Ok(false)`
+/// means the device is now in adb-input fallback mode; `Err` is a confirmed
+/// version mismatch or an encoding error.
+pub fn send(dev: &Device, msg: &ControlMessage) -> Result<bool, String> {
+    let bytes = encode(msg)?;
+    let serial = dev.adb.serial().to_string();
+    let slot = device_slot(&serial);
+    let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+    try_send_locked(dev, &serial, &mut st, &bytes)
+}
+
 /// Incrementing SET_CLIPBOARD sequence number for a device.
 pub fn next_clipboard_sequence(dev: &Device) -> u64 {
     let serial = dev.adb.serial().to_string();
-    with_states(|map| {
-        let st = map.entry(serial).or_default();
+    with_device(&serial, |st| {
         st.clipboard_seq += 1;
         st.clipboard_seq
     })
@@ -441,7 +565,10 @@ pub fn next_clipboard_sequence(dev: &Device) -> u64 {
 /// Cached one-shot `list_apps=true` output for this session.
 pub fn list_apps(dev: &Device) -> Result<Vec<(String, String)>, String> {
     let serial = dev.adb.serial().to_string();
-    if let Some(cached) = with_states(|map| map.get(&serial).and_then(|s| s.list_apps.clone())) {
+    if let Some(cached) = existing_slot(&serial).and_then(|slot| {
+        let st = slot.lock().unwrap_or_else(|e| e.into_inner());
+        st.list_apps.clone()
+    }) {
         return Ok(cached);
     }
     let version = dev.cfg.scrcpy_version.as_str();
@@ -456,8 +583,8 @@ pub fn list_apps(dev: &Device) -> Result<Vec<(String, String)>, String> {
         .shell(&cmd, Duration::from_secs(30))
         .map_err(|e| format!("input_unavailable: {e}"))?;
     let apps = parse_list_apps(&out);
-    with_states(|map| {
-        map.entry(serial).or_default().list_apps = Some(apps.clone());
+    with_device(&serial, |st| {
+        st.list_apps = Some(apps.clone());
     });
     Ok(apps)
 }
@@ -465,19 +592,27 @@ pub fn list_apps(dev: &Device) -> Result<Vec<(String, String)>, String> {
 /// Stop the server for one device and forget its session state.
 pub fn stop(dev: &Device) {
     let serial = dev.adb.serial().to_string();
-    let state = with_states(|map| map.remove(&serial));
-    if let Some(mut st) = state
-        && let Some(server) = st.server.take()
-    {
-        stop_server(server);
+    let slot = states().lock().unwrap_or_else(|e| e.into_inner()).remove(&serial);
+    if let Some(slot) = slot {
+        let server = {
+            let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+            st.server.take()
+        };
+        if let Some(server) = server {
+            stop_server(server);
+        }
     }
 }
 
 /// Stop every server this process started and remove their forwards.
 pub fn stop_all() {
-    let all = with_states(std::mem::take);
-    for (_, mut st) in all {
-        if let Some(server) = st.server.take() {
+    let all = std::mem::take(&mut *states().lock().unwrap_or_else(|e| e.into_inner()));
+    for (_, slot) in all {
+        let server = {
+            let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+            st.server.take()
+        };
+        if let Some(server) = server {
             stop_server(server);
         }
     }
@@ -487,10 +622,11 @@ pub fn stop_all() {
 #[doc(hidden)]
 pub fn force_adb_input(dev: &Device) {
     let serial = dev.adb.serial().to_string();
-    let mut guard = states().lock().unwrap_or_else(|e| e.into_inner());
-    let st = guard.entry(serial).or_default();
-    st.fallback = true;
-    if let Some(server) = st.server.take() {
+    let server = with_device(&serial, |st| {
+        st.fallback = true;
+        st.server.take()
+    });
+    if let Some(server) = server {
         stop_server(server);
     }
 }
@@ -528,7 +664,7 @@ mod tests {
         let mv = encode(&touch_message(ACTION_MOVE, 5, 6, 7, 8)).unwrap();
         assert_eq!(&mv[22..24], &[0xff, 0xff]);
 
-        let scroll = encode(&scroll_message(10, 20, 1080, 1920, 0, SCROLL_ONE)).unwrap();
+        let scroll = encode(&scroll_message(10, 20, 1080, 1920, 0, scroll_fixed(1))).unwrap();
         assert_eq!(scroll.len(), 21);
         assert_eq!(scroll[0], 3);
         assert_eq!(&scroll[1..5], &10i32.to_be_bytes());
@@ -536,7 +672,7 @@ mod tests {
         assert_eq!(&scroll[9..11], &1080u16.to_be_bytes());
         assert_eq!(&scroll[11..13], &1920u16.to_be_bytes());
         assert_eq!(&scroll[13..15], &[0, 0]);
-        assert_eq!(&scroll[15..17], &0x7fffi16.to_be_bytes());
+        assert_eq!(&scroll[15..17], &0x0800i16.to_be_bytes());
         assert_eq!(&scroll[17..21], &[0, 0, 0, 0]);
 
         let clip = encode(&clipboard_message(7, "merhaba ç")).unwrap();
@@ -547,6 +683,35 @@ mod tests {
         assert_eq!(len, "merhaba ç".len());
         assert_eq!(&clip[14..], "merhaba ç".as_bytes());
         assert!(encode(&ControlMessage::Text("x".repeat(301))).is_err());
+        assert_eq!(
+            encode(&clipboard_message(1, &"x".repeat(MAX_CLIPBOARD_BYTES + 1))),
+            Err("text_unsupported".into())
+        );
+        assert!(encode(&clipboard_message(1, &"x".repeat(MAX_CLIPBOARD_BYTES))).is_ok());
+    }
+
+    #[test]
+    fn scroll_fixed_point_uses_one_sixteenth_per_unit_and_saturates() {
+        assert_eq!(SCROLL_ONE, 0x0800);
+        assert_eq!(scroll_fixed(0), 0);
+        assert_eq!(scroll_fixed(1), 0x0800);
+        assert_eq!(scroll_fixed(-1), -0x0800);
+        assert_eq!(scroll_fixed(10), 0x5000);
+        assert_eq!(scroll_fixed(-10), -0x5000);
+        assert_eq!(scroll_fixed(16), i16::MAX);
+        assert_eq!(scroll_fixed(-16), i16::MIN);
+        assert_eq!(scroll_fixed(100), i16::MAX);
+        assert_eq!(scroll_fixed(-100), i16::MIN);
+    }
+
+    #[test]
+    fn version_mismatch_comes_only_from_the_server_stderr() {
+        assert!(stderr_is_version_mismatch(
+            "The server version (5.1) does not match the client (5.2)"
+        ));
+        assert!(!stderr_is_version_mismatch(""));
+        assert!(!stderr_is_version_mismatch("Injection permission denied"));
+        assert!(!stderr_is_version_mismatch("Unable to start activity"));
     }
 
     #[test]

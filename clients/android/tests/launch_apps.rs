@@ -313,6 +313,63 @@ fn launch_runs_policy_keyguard_and_deny_list_checks() {
 }
 
 #[test]
+fn observe_and_nav_only_refuse_open_before_any_device_work() {
+    for (serial, policy, expected) in [
+        ("launch-observe", Policy::Observe, "policy_refused: observe-only device"),
+        (
+            "launch-navonly",
+            Policy::NavOnly,
+            "policy_refused: nav-only allows only HOME and BACK",
+        ),
+    ] {
+        let (dev, calls) = fake_device(serial, policy, |_| panic!("open must not touch the device"));
+        device::set_current(dev);
+        assert_eq!(launch::open_app("Settings"), Err(expected.to_string()), "{serial}");
+        assert!(calls.lock().unwrap().is_empty(), "{serial}: {:?}", calls.lock().unwrap());
+    }
+}
+
+#[test]
+fn alias_names_resolve_to_their_own_packages_not_the_play_store() {
+    for (name, pkg) in [
+        ("camera", "com.android.camera2"),
+        ("gallery", "com.google.android.apps.photos"),
+        ("youtube", "com.google.android.youtube"),
+        ("smarttube", "org.smarttube.stable"),
+    ] {
+        let pkg_owned = pkg.to_string();
+        let (dev, calls) = fake_device(&format!("launch-alias-{name}"), Policy::Playground, move |cmd| {
+            if cmd == "dumpsys window" {
+                return Ok(unlocked_focus("com.android.launcher3/.Launcher").into_bytes());
+            }
+            if cmd.starts_with("pm path ") {
+                if cmd == format!("pm path {pkg_owned}") {
+                    return Ok(format!("package:/data/app/{pkg_owned}.apk\n").into_bytes());
+                }
+                return Err("not found".into());
+            }
+            if cmd.starts_with("cmd package resolve-activity") {
+                return Ok(format!("{pkg_owned}/.Main\n").into_bytes());
+            }
+            if cmd.starts_with("am start") {
+                return Ok(b"Starting: Intent\n".to_vec());
+            }
+            Ok(Vec::new())
+        });
+        device::set_current(dev);
+        assert_eq!(launch::open_app(name), Ok("am-start"), "{name}");
+        let cmds = shells(&calls);
+        assert!(
+            !cmds.iter().any(|c| c.contains("com.android.vending")),
+            "{name} resolved to the Play Store: {cmds:?}"
+        );
+        assert!(cmds.iter().any(|c| c == &format!("pm path {pkg}")), "{name}: {cmds:?}");
+        let am = cmds.iter().find(|c| c.starts_with("am start")).unwrap();
+        assert!(am.contains(&format!("{pkg}/.Main")), "{name}: {am}");
+    }
+}
+
+#[test]
 fn no_random_event_injector_is_used_anywhere_in_the_crate() {
     let forbidden = concat!("mon", "key");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
