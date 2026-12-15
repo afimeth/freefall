@@ -171,11 +171,31 @@ With several machines connected, MCP control requests name the machine:
 - Traffic is plain `ws://` inside the tailnet, which WireGuard encrypts. `wss://`
   is a later step.
 
+## Local models
+
+With a local OpenAI-compatible server (llama.cpp, vLLM) and a thinking model,
+turn thinking off or every planner turn spends `max_tokens` on reasoning and
+writes no command: `model_thinking = false` in the config (or
+`FREEFALL_MODEL_THINKING=0`). `decider = "structured:openai-compatible:MODEL"`
+uses the same server for safety checks, `step_done` and the screen choice.
+
+A small decider is often sure of itself and picks the machine you typed on
+instead of asking. To be asked "Which screen?" whenever a request names no
+machine, set `decider = "local"` under `[fleet]`.
+
+## Drive mode with a target app (Linux)
+
+A Private-mode frame shows the target's window even when another window covers
+it, but drive input lands on whatever is in front. The Linux client refuses
+drive input for a bound target unless the target's window is active
+(`off_target_window`); the brain then replans, and `open "App"` brings a
+running app's window forward (KWin) instead of starting a second copy.
+
 ## Known limits
 
 - Live mode (`live.start`) is not routed; it runs on the machine that started it.
 - The decider sees only the request text and the screen list, not the screens.
-- The planner prompt is still the macOS/Windows one on a Linux brain (the
-  package that adds a Linux prompt is separate).
+- The planner prompt follows the client's OS (`session.create` client name):
+  a Linux client gets the Linux prompt whatever the brain host runs.
 - A client refused at `session.create` (for example a wrong `--machine` over
   loopback) keeps retrying with back-off; check the brain's output.
