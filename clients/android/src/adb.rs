@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 /// unauthorized). Capture turns these into `capture_stale` / `capture_ended`.
 pub const ADB_OFFLINE: &str = "adb_offline";
 
+/// Prefix of errors where the runner's own timeout killed a slow adb command.
+/// This is not a transport/offline marker: a slow device can still be online.
+pub const ADB_TIMEOUT: &str = "adb_timeout";
+
 /// How an adb command is executed. Tests use `testing::FakeAdb`.
 pub trait AdbRunner: Send + Sync {
     fn run(&self, args: &[String], timeout: Duration) -> Result<Vec<u8>, String>;
@@ -104,7 +108,7 @@ impl AdbRunner for RealRunner {
         let err = err_thread.join().unwrap_or_default();
         if timed_out {
             return Err(format!(
-                "{} timed out after {:.1}s",
+                "{ADB_TIMEOUT}: {} timed out after {:.1}s",
                 self.bin.display(),
                 timeout.as_secs_f64()
             ));
@@ -303,11 +307,10 @@ fn offline_marker(message: &str) -> bool {
         "protocol fault",
         "device unauthorized",
         "unauthorized",
-        "closed",
-        "timed out",
     ]
     .iter()
     .any(|m| lower.contains(m))
+        || (lower.contains("device") && lower.contains("not found"))
 }
 
 fn offline_error(e: String) -> String {
@@ -425,6 +428,25 @@ mod tests {
         let fake = Arc::new(FakeAdb::new().on_error("shell wm size", "error: device offline"));
         let e = fake.adb("s").shell("wm size", Duration::from_secs(1)).unwrap_err();
         assert!(e.starts_with(ADB_OFFLINE), "{e}");
+
+        let fake = Arc::new(FakeAdb::new().on_error(
+            "shell uiautomator dump",
+            "adb_timeout: /usr/bin/adb timed out after 10.0s",
+        ));
+        let e = fake.adb("s").shell("uiautomator dump", Duration::from_secs(10)).unwrap_err();
+        assert!(e.starts_with(ADB_TIMEOUT), "{e}");
+        assert!(!e.starts_with(ADB_OFFLINE), "{e}");
+    }
+
+    #[test]
+    fn offline_markers_are_real_adb_transport_errors_only() {
+        assert!(offline_marker("error: device offline"));
+        assert!(offline_marker("error: device 's' not found"));
+        assert!(offline_marker("adb: device unauthorized"));
+        assert!(offline_marker("adb: failed to connect to 'x'"));
+        assert!(!offline_marker("/usr/bin/adb timed out after 10.0s"));
+        assert!(!offline_marker("adb_timeout: /usr/bin/adb timed out after 10.0s"));
+        assert!(!offline_marker("uiautomator dump closed"));
     }
 
     #[test]
@@ -442,6 +464,7 @@ mod tests {
         let runner = RealRunner::new("/bin/sh");
         let started = Instant::now();
         let e = runner.run(&["-c".into(), "sleep 5".into()], Duration::from_millis(60)).unwrap_err();
+        assert!(e.starts_with(ADB_TIMEOUT), "{e}");
         assert!(e.contains("timed out"), "{e}");
         assert!(started.elapsed() < Duration::from_secs(2));
         let out = runner.run(&["-c".into(), "printf hi".into()], Duration::from_secs(2)).unwrap();
@@ -456,6 +479,7 @@ mod tests {
         let e = runner
             .run(&["-c".into(), "sleep 5; true".into()], Duration::from_millis(60))
             .unwrap_err();
+        assert!(e.starts_with(ADB_TIMEOUT), "{e}");
         assert!(e.contains("timed out"), "{e}");
         assert!(started.elapsed() < Duration::from_secs(2), "reader threads blocked on grandchild");
     }

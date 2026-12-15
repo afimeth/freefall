@@ -24,7 +24,7 @@ fn job(name: &str, serial: &str) -> Job {
         policy: Policy::Harmless,
         ..Default::default()
     };
-    Job { name: name.to_string(), cfg, android: AndroidConfig::default() }
+    Job { name: name.to_string(), cfg, android: AndroidConfig::default(), client_toml: None }
 }
 
 fn online_fake() -> Arc<FakeAdb> {
@@ -197,7 +197,19 @@ fn error_classification_matches_the_supervisor_rules() {
     assert_eq!(classify_error(AUTH_REJECTED), Outcome::AuthRejected);
     assert_eq!(classify_error("capture_ended: device rebooted"), Outcome::Restart);
     assert_eq!(classify_error("capture_ended: adb device gone (serial)"), Outcome::Restart);
-    assert_eq!(classify_error("bad token file"), Outcome::Config);
+    assert_eq!(
+        classify_error("/tmp/fleet-token-tab does not hold a fleet token (hex from `freefall fleet token`)"),
+        Outcome::Config
+    );
+    assert_eq!(
+        classify_error("a brain on another machine needs a fleet token (--token-file)"),
+        Outcome::Config
+    );
+    assert_eq!(
+        classify_error("the brain is not on a tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48); pass --allow-remote-brain to connect anyway"),
+        Outcome::Config
+    );
+    assert_eq!(classify_error("device backend token error"), Outcome::Fatal);
     assert_eq!(classify_error("capture_stale: adb offline"), Outcome::Restart);
     assert_eq!(classify_error("adb_offline: timed out"), Outcome::Restart);
 }
@@ -339,21 +351,45 @@ fn drive_mode_needs_allow_headless_drive_in_client_toml() {
 
 #[test]
 fn drive_device_stops_before_adb_when_headless_drive_is_not_allowed() {
-    let fake = Arc::new(FakeAdb::new());
+    struct StopOnGetState {
+        stop: Arc<AtomicBool>,
+        calls: Mutex<Vec<String>>,
+    }
+    impl AdbRunner for StopOnGetState {
+        fn run(&self, args: &[String], _timeout: Duration) -> Result<Vec<u8>, String> {
+            let joined = args.join(" ");
+            self.calls.lock().unwrap().push(joined.clone());
+            if joined.contains("get-state") {
+                // If the policy check regressed and reached adb, stop the loop
+                // so the test fails on its assertions instead of hanging.
+                self.stop.store(true, Ordering::SeqCst);
+                return Err("error: device 'serial' not found".into());
+            }
+            Err(format!("unexpected adb call: {joined}"))
+        }
+    }
+
     let mut j = job("oppo", "serial");
     j.cfg.mode = Mode::Drive;
     j.cfg.policy = Policy::Playground;
+    j.client_toml = Some(std::env::temp_dir().join(format!(
+        "freefall-android-no-client-toml-{}.toml",
+        std::process::id()
+    )));
     let stop = Arc::new(AtomicBool::new(false));
     let shutdowns = Arc::new(AtomicUsize::new(0));
     let shutdown_c = shutdowns.clone();
+    let runner = Arc::new(StopOnGetState { stop: stop.clone(), calls: Mutex::new(Vec::new()) });
+    let calls = runner.clone();
     let hooks = Hooks::new(|_, _| Ok(()), move |_| {
         shutdown_c.fetch_add(1, Ordering::SeqCst);
     })
     .with_sleep(|_| {})
-    .with_adb(move |serial, _| Adb::with_runner(serial, fake.clone()));
+    .with_adb(move |serial, _| Adb::with_runner(serial, runner.clone()));
     let reason = supervise(j, stop, &hooks);
     assert!(matches!(reason, StopReason::Config(ref e) if e.contains("allow_headless_drive")), "{reason:?}");
     assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+    assert!(calls.calls.lock().unwrap().is_empty(), "drive policy check must stop before adb");
 }
 
 #[test]

@@ -42,6 +42,9 @@ pub struct Job {
     pub name: String,
     pub cfg: DeviceConfig,
     pub android: AndroidConfig,
+    /// Optional override for the `client.toml` path checked by drive mode.
+    /// `None` uses `runner::config_path("client.toml")`.
+    pub client_toml: Option<std::path::PathBuf>,
 }
 
 /// Why a device thread ended.
@@ -112,11 +115,24 @@ pub enum Outcome {
 }
 
 fn is_config_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("token")
-        || lower.contains("chmod 600")
-        || lower.contains("must be private")
-        || lower.contains("allow_headless_drive")
+    // Match the policy/config errors core returns, not broad words like
+    // "token" that could also appear in an unrelated runtime error.
+    const MARKERS: &[&str] = &[
+        "must be private: chmod 600",
+        "is not a file",
+        "does not hold a fleet token",
+        "allow_headless_drive",
+        "needs a fleet token",
+        "is not on a tailnet address",
+        "only ws:// brain URLs are supported",
+        "brain URL must end in",
+        "no credentials in the brain URL",
+        "drive mode needs the app's consent flow",
+        "--drive-consent goes with --mode drive",
+        "needs --fleet",
+        "this host name is not a valid machine name",
+    ];
+    MARKERS.iter().any(|m| err.contains(m))
 }
 
 /// Classify a `run_fleet` error: a rejected token stops, `capture_ended` and
@@ -150,13 +166,20 @@ pub fn drive_allowed(cfg: &DeviceConfig, client_toml: &std::path::Path) -> Resul
     }
 }
 
-fn check_drive(cfg: &DeviceConfig) -> Result<(), String> {
+fn check_drive(cfg: &DeviceConfig, client_toml: Option<&std::path::Path>) -> Result<(), String> {
     if cfg.mode != Mode::Drive {
         return Ok(());
     }
-    let path = runner::config_path("client.toml")
-        .ok_or_else(|| "drive mode needs a config directory for client.toml".to_string())?;
-    drive_allowed(cfg, &path)
+    let fallback;
+    let path = match client_toml {
+        Some(p) => p,
+        None => {
+            fallback = runner::config_path("client.toml")
+                .ok_or_else(|| "drive mode needs a config directory for client.toml".to_string())?;
+            &fallback
+        }
+    };
+    drive_allowed(cfg, path)
 }
 
 fn sleep_interruptible(total: Duration, stop: &AtomicBool, sleep: &dyn Fn(Duration)) -> bool {
@@ -176,21 +199,64 @@ fn is_tcp_serial(serial: &str) -> bool {
     serial.contains(':')
 }
 
-fn run_reconnect_hook(cmd: &str) {
-    if cmd.trim().is_empty() {
+fn run_reconnect_hook(cmd: &str, stop: &AtomicBool) {
+    if cmd.trim().is_empty() || stop.load(Ordering::SeqCst) {
         return;
     }
     eprintln!("android: running reconnect_hook (100s timeout)");
-    // The hook is the operator's own command; `timeout` enforces the 100 s cap
-    // without leaving a child behind.
-    match std::process::Command::new("timeout")
-        .args(["100", "sh", "-c", cmd])
-        .status()
+    // The hook is the operator's own command; `timeout` enforces the 100 s cap.
+    // It runs in its own process group so SIGTERM can kill the whole tree
+    // instead of leaving the hook behind.
+    let mut command = std::process::Command::new("timeout");
+    command.args(["100", "sh", "-c", cmd]);
+    #[cfg(unix)]
     {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!("android: reconnect_hook exited with {status}"),
-        Err(e) => eprintln!("android: reconnect_hook failed to start: {e}"),
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
     }
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("android: reconnect_hook failed to start: {e}");
+            return;
+        }
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    eprintln!("android: reconnect_hook exited with {status}");
+                }
+                return;
+            }
+            Ok(None) => {
+                if stop.load(Ordering::SeqCst) {
+                    kill_hook(&mut child);
+                    eprintln!("android: reconnect_hook stopped");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                eprintln!("android: reconnect_hook wait failed: {e}");
+                kill_hook(&mut child);
+                return;
+            }
+        }
+    }
+}
+
+fn kill_hook(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The child is its own process-group leader (process_group(0)).
+        let pid = child.id() as i32;
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Poll `adb get-state` until the device is available. Returns false when the
@@ -232,7 +298,7 @@ pub fn wait_online(
             && last_hook.is_none_or(|t| t.elapsed() >= HOOK_EVERY)
         {
             *last_hook = Some(Instant::now());
-            run_reconnect_hook(&cfg.reconnect_hook);
+            run_reconnect_hook(&cfg.reconnect_hook, stop);
         }
         if !sleep_interruptible(wait_delay(attempt), stop, sleep) {
             return false;
@@ -243,7 +309,11 @@ pub fn wait_online(
 
 /// Supervise one device until stopped, a rejected token, or a fatal error.
 pub fn supervise(job: Job, stop: Arc<AtomicBool>, hooks: &Hooks) -> StopReason {
-    if let Err(e) = check_drive(&job.cfg) {
+    let client_toml = job
+        .client_toml
+        .clone()
+        .or_else(|| runner::config_path("client.toml"));
+    if let Err(e) = check_drive(&job.cfg, client_toml.as_deref()) {
         eprintln!("android: {}: {e}", job.name);
         (hooks.shutdown)(&job.name);
         return StopReason::Config(e);
@@ -346,7 +416,7 @@ mod tests {
             screen: "tablet".into(),
             ..Default::default()
         };
-        Job { name: "tab".into(), cfg, android: AndroidConfig::default() }
+        Job { name: "tab".into(), cfg, android: AndroidConfig::default(), client_toml: None }
     }
 
     fn online_fake() -> Arc<FakeAdb> {
@@ -365,16 +435,28 @@ mod tests {
         assert_eq!(classify_error("capture_ended: adb device gone (s)"), Outcome::Restart);
         assert_eq!(classify_error("capture_stale: adb offline"), Outcome::Restart);
         assert_eq!(classify_error(&format!("{ADB_OFFLINE}: adb timed out")), Outcome::Restart);
-        assert_eq!(classify_error("bad token file"), Outcome::Config);
+        assert_eq!(
+            classify_error("/tmp/fleet-token-tab does not hold a fleet token (hex from `freefall fleet token`)"),
+            Outcome::Config
+        );
         assert_eq!(
             classify_error("/tmp/fleet-token-tab must be private: chmod 600 it (it is 644)"),
             Outcome::Config
         );
         assert_eq!(
-            classify_error("drive mode from the headless fleet client needs allow_headless_drive"),
+            classify_error("drive mode from the headless fleet client needs `[client] allow_headless_drive = true` in /tmp/client.toml (mode 0600)"),
+            Outcome::Config
+        );
+        assert_eq!(
+            classify_error("a brain on another machine needs a fleet token (--token-file)"),
+            Outcome::Config
+        );
+        assert_eq!(
+            classify_error("the brain is not on a tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48); pass --allow-remote-brain to connect anyway"),
             Outcome::Config
         );
         assert_eq!(classify_error("device backend exploded"), Outcome::Fatal);
+        assert_eq!(classify_error("device backend token cache exploded"), Outcome::Fatal);
     }
 
     #[test]
@@ -569,6 +651,52 @@ mod tests {
         let text = std::fs::read_to_string(&marker).unwrap_or_default();
         assert_eq!(text.lines().count(), 1, "hook ran {text:?}");
         assert!(last_hook.is_some());
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_hook_is_killed_when_stop_is_set() {
+        let marker = std::env::temp_dir().join(format!(
+            "freefall-android-hook-stop-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = stop.clone();
+        let hook = format!("echo $$ > {}; sleep 30", marker.display());
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || run_reconnect_hook(&hook, &stop_c));
+        let start_deadline = Instant::now() + Duration::from_secs(2);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&marker)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < start_deadline, "hook did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "hook was not stopped promptly");
+
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat
+                    .rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.split_whitespace().next())
+                    != Some("Z"),
+                Err(_) => false,
+            };
+            if !alive {
+                break;
+            }
+            assert!(Instant::now() < kill_deadline, "hook process {pid} is still alive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = std::fs::remove_file(&marker);
     }
 

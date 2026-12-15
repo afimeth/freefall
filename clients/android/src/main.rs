@@ -4,9 +4,10 @@
 //! enabled device, installs SIGTERM/SIGINT handling, and exits:
 //! - 0 on SIGTERM/SIGINT;
 //! - 2 on a config/CLI error, or when every device stopped on a
-//!   config/policy refusal (so systemd's RestartPreventExitStatus applies);
+//!   config/policy refusal or rejected token without a fatal/stopped result
+//!   (so systemd's RestartPreventExitStatus applies);
 //! - 3 when every device stopped because the brain rejected its token;
-//! - 1 for any other all-devices-stopped failure.
+//! - 1 for any other all-devices-stopped failure (including any Fatal).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -205,14 +206,22 @@ fn exit_code(results: &[StopReason], signalled: bool) -> i32 {
     if signalled {
         return 0;
     }
-    if !results.is_empty() && results.iter().all(|r| *r == StopReason::AuthRejected) {
+    if results.is_empty() {
+        return 1;
+    }
+    if results.iter().all(|r| *r == StopReason::Stopped) {
+        return 0;
+    }
+    if results.iter().all(|r| *r == StopReason::AuthRejected) {
         return 3;
     }
-    if !results.is_empty() && results.iter().all(|r| matches!(r, StopReason::Config(_))) {
+    // A mixed or all-config set of permanent refusals stops the process for
+    // good; never return 1 (which systemd would restart every 5 s).
+    if results
+        .iter()
+        .all(|r| matches!(r, StopReason::AuthRejected | StopReason::Config(_)))
+    {
         return 2;
-    }
-    if !results.is_empty() && results.iter().all(|r| *r == StopReason::Stopped) {
-        return 0;
     }
     1
 }
@@ -239,6 +248,7 @@ fn run_supervisor(config: &Config, selected: &[(&str, &DeviceConfig)]) -> i32 {
             name: name.clone(),
             cfg: cfg.clone(),
             android: config.android.clone(),
+            client_toml: None,
         };
         let stop = stop.clone();
         let tx = tx.clone();
@@ -325,11 +335,14 @@ mod tests {
     fn exit_codes_follow_the_supervisor_policy() {
         use StopReason::*;
         assert_eq!(exit_code(&[Config("x".into()), Config("y".into())], false), 2);
-        assert_eq!(exit_code(&[Config("x".into()), AuthRejected], false), 1);
+        assert_eq!(exit_code(&[Config("x".into()), AuthRejected], false), 2);
+        assert_eq!(exit_code(&[AuthRejected, Config("x".into()), Config("y".into())], false), 2);
         assert_eq!(exit_code(&[Config("x".into()), Fatal("other".into())], false), 1);
         assert_eq!(exit_code(&[AuthRejected, AuthRejected], true), 0);
         assert_eq!(exit_code(&[AuthRejected, AuthRejected], false), 3);
         assert_eq!(exit_code(&[AuthRejected, Fatal("policy".into())], false), 1);
+        assert_eq!(exit_code(&[Fatal("only".into())], false), 1);
+        assert_eq!(exit_code(&[Config("x".into()), Stopped], false), 1);
         assert_eq!(exit_code(&[Stopped], false), 0);
         assert_eq!(exit_code(&[], false), 1);
     }
