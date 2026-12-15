@@ -168,10 +168,15 @@ pub fn open(cfg: PortalCaptureConfig) -> Result<PortalCapture, String> {
         ));
     }
     let used_token = token.is_some();
-    let started = portal::start(source, token, cfg.interactive).map_err(|e| match e {
-        // The token was already taken out of the store: a rejected one is gone.
-        StartError::Rejected(s) | StartError::Failed(s) => s,
-    })?;
+    let started =
+        portal::start(source, token.clone(), cfg.interactive).map_err(|e| settle_token(&mut store, &key, token, source, e))?;
+    // A monitor approval is kept whatever fails next (the old token is used
+    // up now); a window approval only once the pick is checked below.
+    if source == Source::Monitors
+        && let Some(tok) = &started.restore_token
+    {
+        store.put(&key, tok)?;
+    }
 
     let nodes: Vec<u32> = started.streams.iter().map(|s| s.node_id).collect();
     let pw = stream::spawn(started.fd, nodes)?;
@@ -205,7 +210,9 @@ pub fn open(cfg: PortalCaptureConfig) -> Result<PortalCapture, String> {
         let w = &private_windows[i];
         private = Some(PrivateState { binding: t.binding, uuid: w.uuid.clone(), rect: w.rect });
     }
-    if let Some(tok) = &started.restore_token {
+    if source == Source::Window
+        && let Some(tok) = &started.restore_token
+    {
         store.put(&key, tok)?;
     }
 
@@ -258,6 +265,32 @@ pub fn open(cfg: PortalCaptureConfig) -> Result<PortalCapture, String> {
         quality: cfg.jpeg_quality,
         report,
     })
+}
+
+/// The token store after a failed `portal::start`, and the error message.
+/// The old token was taken out of the store before the call:
+/// - rejected (cancelled, refused, not accepted): it stays gone;
+/// - failed before `Start` (portal not up yet, a D-Bus error): it was never
+///   used, so it goes back, and an unattended client can try again later;
+/// - failed after `Start`: the old one is used up; the new one is kept for a
+///   monitor source. A window token is only kept once the picked window has
+///   been checked against the target, which did not happen here.
+pub fn settle_token(store: &mut TokenStore, key: &str, old: Option<String>, source: Source, e: StartError) -> String {
+    match e {
+        StartError::Rejected(msg) => msg,
+        StartError::Failed(msg) => {
+            if let Some(t) = old {
+                let _ = store.put(key, &t);
+            }
+            msg
+        }
+        StartError::FailedAfterStart { msg, new_token } => {
+            if let (Some(t), Source::Monitors) = (new_token, source) {
+                let _ = store.put(key, &t);
+            }
+            msg
+        }
+    }
 }
 
 fn black_frame() -> Result<Frame, String> {

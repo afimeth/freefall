@@ -46,14 +46,18 @@ pub enum StartError {
     /// The user cancelled, the portal refused, or (non-interactive) the token
     /// was not accepted: the stored token must be cleared.
     Rejected(String),
-    /// Anything else (no portal, D-Bus failure).
+    /// Anything else before `Start` ran (no portal yet, D-Bus failure): the
+    /// stored token was never used and stays valid.
     Failed(String),
+    /// `Start` succeeded (the old token is used up) but the session could not
+    /// be finished; `new_token` is the one `Start` returned.
+    FailedAfterStart { msg: String, new_token: Option<String> },
 }
 
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StartError::Rejected(s) | StartError::Failed(s) => f.write_str(s),
+            StartError::Rejected(s) | StartError::Failed(s) | StartError::FailedAfterStart { msg: s, .. } => f.write_str(s),
         }
     }
 }
@@ -232,14 +236,20 @@ pub fn start(source: Source, token: Option<String>, interactive: bool) -> Result
                 let new_token = streams.restore_token().map(str::to_string);
                 if list.is_empty() {
                     let _ = session.close().await;
-                    let _ = res_tx.send(Err(StartError::Rejected("capture: the portal returned no streams".into())));
+                    let _ = res_tx.send(Err(StartError::FailedAfterStart {
+                        msg: "capture: the portal returned no streams".into(),
+                        new_token: None,
+                    }));
                     return;
                 }
                 let fd = match proxy.open_pipe_wire_remote(&session, Default::default()).await {
                     Ok(fd) => fd,
                     Err(e) => {
                         let _ = session.close().await;
-                        let _ = res_tx.send(Err(StartError::Failed(format!("capture: portal OpenPipeWireRemote: {e}"))));
+                        let _ = res_tx.send(Err(StartError::FailedAfterStart {
+                            msg: format!("capture: portal OpenPipeWireRemote: {e}"),
+                            new_token,
+                        }));
                         return;
                     }
                 };

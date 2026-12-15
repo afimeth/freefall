@@ -92,3 +92,32 @@ fn refuses_symlinks_and_garbage() {
     assert!(TokenStore::load(&dir).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_failed_start_keeps_or_drops_the_token_by_cause() {
+    use freefall_linux::capture::portal::{Source, StartError};
+    use freefall_linux::capture::settle_token;
+    let dir = tmpdir("settle").join("freefall");
+    let mut s = TokenStore::load(&dir).unwrap();
+
+    // The portal was not up yet: the token was never used and goes back.
+    let msg = settle_token(&mut s, "monitor", Some("tok-1".into()), Source::Monitors, StartError::Failed("no portal".into()));
+    assert_eq!(msg, "no portal");
+    assert_eq!(TokenStore::load(&dir).unwrap().peek("monitor"), Some("tok-1"));
+
+    // Rejected (cancelled, or not accepted): it stays gone.
+    let mut s = TokenStore::load(&dir).unwrap();
+    let t = s.take("monitor").unwrap();
+    settle_token(&mut s, "monitor", t, Source::Monitors, StartError::Rejected("cancelled".into()));
+    assert_eq!(TokenStore::load(&dir).unwrap().peek("monitor"), None);
+
+    // Start ran, then OpenPipeWireRemote failed: the new monitor token is kept,
+    // a window token is not (the pick was never checked).
+    let fail = |t: &str| StartError::FailedAfterStart { msg: "pw".into(), new_token: Some(t.into()) };
+    settle_token(&mut s, "monitor", Some("old".into()), Source::Monitors, fail("tok-2"));
+    settle_token(&mut s, "window:org.kde.kate", Some("old-w".into()), Source::Window, fail("tok-w2"));
+    let s = TokenStore::load(&dir).unwrap();
+    assert_eq!(s.peek("monitor"), Some("tok-2"));
+    assert_eq!(s.peek("window:org.kde.kate"), None);
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
