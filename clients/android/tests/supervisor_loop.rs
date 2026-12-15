@@ -135,11 +135,11 @@ fn ok_sessions_restart_after_the_retry_delay_until_stopped() {
 }
 
 #[test]
-fn auth_rejected_config_and_fatal_errors_stop_that_device_without_retry() {
+fn auth_rejected_config_and_explicit_fatal_errors_stop_that_device_without_retry() {
     for (err, expected) in [
         (AUTH_REJECTED.to_string(), StopReason::AuthRejected),
         ("token file must be private: chmod 600".to_string(), StopReason::Config(String::new())),
-        ("some other fatal error".to_string(), StopReason::Fatal(String::new())),
+        ("fatal: unrecoverable setup".to_string(), StopReason::Fatal(String::new())),
     ] {
         let fake = online_fake();
         let runs = Arc::new(AtomicUsize::new(0));
@@ -168,6 +168,51 @@ fn auth_rejected_config_and_fatal_errors_stop_that_device_without_retry() {
             StopReason::Fatal(_) => assert!(matches!(reason, StopReason::Fatal(_)), "{reason:?}"),
             _ => unreachable!(),
         }
+    }
+}
+
+#[test]
+fn unexpected_setup_and_tool_errors_restart_the_device_with_backoff() {
+    for err in [
+        "scrcpy push failed: permission denied",
+        "uiautomator dump: unexpected output",
+        "am start: SecurityException",
+        "some other unexpected error",
+    ] {
+        let fake = online_fake();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let runs_c = runs.clone();
+        let stop_c = stop.clone();
+        let shutdown_c = shutdowns.clone();
+        let sleeps_c = sleeps.clone();
+        let err_c = err.to_string();
+        let hooks = Hooks::new(
+            move |_, _| {
+                let n = runs_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(err_c.clone())
+                } else {
+                    stop_c.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            move |_| {
+                shutdown_c.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .with_sleep(move |d| sleeps_c.lock().unwrap().push(d))
+        .with_adb(move |serial, _| Adb::with_runner(serial, fake.clone()));
+        let reason = supervise(job("tab", "100.68.242.35:5555"), stop, &hooks);
+        assert_eq!(reason, StopReason::Stopped, "{err}");
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "{err}");
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 2, "{err}");
+        assert!(
+            sleeps.lock().unwrap().iter().any(|d| *d <= Duration::from_secs(RETRY_S)),
+            "{err}: restart wait missing"
+        );
     }
 }
 
@@ -219,13 +264,16 @@ fn error_classification_matches_the_supervisor_rules() {
         classify_error("the brain is not on a tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48); pass --allow-remote-brain to connect anyway"),
         Outcome::Config
     );
-    assert_eq!(classify_error("device backend token error"), Outcome::Fatal);
+    assert_eq!(classify_error("device backend token error"), Outcome::Restart);
+    assert_eq!(classify_error("scrcpy push failed: permission denied"), Outcome::Restart);
+    assert_eq!(classify_error("uiautomator dump: unexpected output"), Outcome::Restart);
     assert_eq!(classify_error("capture_stale: adb offline"), Outcome::Restart);
     assert_eq!(classify_error("adb_offline: timed out"), Outcome::Restart);
     assert_eq!(
         classify_error("adb_timeout: /usr/bin/adb timed out after 5.0s"),
         Outcome::Restart
     );
+    assert_eq!(classify_error("fatal: unrecoverable setup"), Outcome::Fatal);
 }
 
 #[test]

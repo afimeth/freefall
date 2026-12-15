@@ -4,14 +4,14 @@
 //! - An ended capture (`capture_ended: ...`, including a rebooted device whose
 //!   boot id changed) stops the server for that device and starts the loop
 //!   again with a fresh stand-in binding.
-//! - An adb failure outside the fleet loop (`adb_offline`, `adb_timeout`,
-//!   `capture_stale`) also runs the shutdown hook and restarts the device after
-//!   `RETRY_S`.
+//! - Any other session or setup failure (`adb_offline`, `adb_timeout`,
+//!   `capture_stale`, scrcpy push errors, unexpected uiautomator/am errors)
+//!   also runs the shutdown hook and restarts the device after `RETRY_S`.
 //! - A rejected token (`AUTH_REJECTED`) stops that device for good.
 //! - A config/policy refusal (drive mode without `allow_headless_drive`, a bad
-//!   token file) stops that device for good with `StopReason::Config`; other
-//!   permanent errors stop it with `StopReason::Fatal`. Other devices keep
-//!   running.
+//!   token file) stops that device for good with `StopReason::Config`; an error
+//!   with an explicit fatal marker stops it with `StopReason::Fatal`. Other
+//!   devices keep running.
 //!
 //! Short adb drops stay inside `run_fleet`: capture reports `capture_stale`,
 //! the WebSocket reconnects with core's backoff, and the machine stays in the
@@ -21,12 +21,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::fleet::is_fatal;
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args};
 use freefall_client_core::transport::AUTH_REJECTED;
 
-use crate::adb::{ADB_OFFLINE, ADB_TIMEOUT, Adb, AdbState};
+use crate::adb::{Adb, AdbState};
 use crate::config::{AndroidConfig, DeviceConfig};
 use crate::device::{Device, Shared, parse_wm_size, set_current, stand_in_binding};
 
@@ -139,22 +138,26 @@ fn is_config_error(err: &str) -> bool {
     MARKERS.iter().any(|m| err.contains(m))
 }
 
-/// Classify a `run_fleet` error: a rejected token stops, `capture_ended` and
-/// adb offline/timeout/stale errors restart with a fresh setup, config/policy
-/// errors stop with `Config`, everything else is fatal for this device.
+fn is_explicit_fatal(err: &str) -> bool {
+    // Only a deliberate marker stops a device thread for good. Transient
+    // setup/tool failures (scrcpy push, uiautomator dump, am start, adb drops)
+    // restart with the supervisor delay instead.
+    err.starts_with("fatal:") || err.starts_with("permanent:")
+}
+
+/// Classify a `run_fleet` error: a rejected token stops, config/policy errors
+/// stop with `Config`, explicit fatal markers stop with `Fatal`, and everything
+/// else (capture_ended, adb drops, setup/tool failures) restarts with a fresh
+/// setup after the retry delay.
 pub fn classify_error(err: &str) -> Outcome {
     if err.starts_with(AUTH_REJECTED) {
         Outcome::AuthRejected
-    } else if is_fatal(err)
-        || err.starts_with(ADB_OFFLINE)
-        || err.starts_with(ADB_TIMEOUT)
-        || err.starts_with("capture_stale")
-    {
-        Outcome::Restart
     } else if is_config_error(err) {
         Outcome::Config
-    } else {
+    } else if is_explicit_fatal(err) {
         Outcome::Fatal
+    } else {
+        Outcome::Restart
     }
 }
 
@@ -432,6 +435,7 @@ pub fn supervise(job: Job, stop: Arc<AtomicBool>, hooks: &Hooks) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adb::ADB_OFFLINE;
     use crate::device;
     use crate::testing::FakeAdb;
 
@@ -485,8 +489,12 @@ mod tests {
             classify_error("the brain is not on a tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48); pass --allow-remote-brain to connect anyway"),
             Outcome::Config
         );
-        assert_eq!(classify_error("device backend exploded"), Outcome::Fatal);
-        assert_eq!(classify_error("device backend token cache exploded"), Outcome::Fatal);
+        assert_eq!(classify_error("device backend exploded"), Outcome::Restart);
+        assert_eq!(classify_error("device backend token cache exploded"), Outcome::Restart);
+        assert_eq!(classify_error("scrcpy push failed: permission denied"), Outcome::Restart);
+        assert_eq!(classify_error("uiautomator dump: unexpected output"), Outcome::Restart);
+        assert_eq!(classify_error("fatal: unrecoverable setup"), Outcome::Fatal);
+        assert_eq!(classify_error("permanent: unsupported device"), Outcome::Fatal);
     }
 
     #[test]

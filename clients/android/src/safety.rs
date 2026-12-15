@@ -349,14 +349,18 @@ fn current_front_package(dev: &Device) -> Option<String> {
 }
 
 fn check_compose_guard(dev: &Device, a: &Action<'_>) -> Result<(), String> {
-    let (points, cx, cy) = match a {
-        Action::Tap { x, y, .. } => (None, Some(*x), Some(*y)),
-        Action::Swipe { from, to } => (Some((*from, *to)), None, None),
+    let (points, cx, cy, enter) = match a {
+        Action::Tap { x, y, .. } => (None, Some(*x), Some(*y), false),
+        Action::Swipe { from, to } => (Some((*from, *to)), None, None, false),
+        Action::Key { code } if *code == 66 || *code == 160 => (None, None, None, true),
         _ => return Ok(()),
     };
     let Some(pkg) = current_front_package(dev) else { return Ok(()) };
     if !is_compose_package(dev, &pkg) {
         return Ok(());
+    }
+    if enter {
+        return Err(format!("compose_guard: enter in {pkg}"));
     }
     let height = i64::from(dev.shared.lock().unwrap_or_else(|e| e.into_inner()).size.1);
     let threshold = height - compose_guard_px(dev);
@@ -693,6 +697,29 @@ pub fn check(dev: &Device, a: &Action<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// Re-run the cheap checks for the second tap of a same-spot pair: policy,
+/// keyguard, compose guard, deny labels and a fresh focus comparison. The
+/// caller skips only the screencap/thumbnail comparison because the first tap
+/// happened less than 80 ms earlier.
+pub fn check_repeat_tap(dev: &Device, x: i32, y: i32) -> Result<(), String> {
+    let action = Action::Tap { x, y, node: None };
+    check_policy(dev, &action)?;
+    check_keyguard(dev, &action)?;
+    check_open_deny(dev, &action)?;
+    check_compose_guard(dev, &action)?;
+    check_deny(dev, &action)?;
+    let fresh_focus = dev.adb.focus().map_err(|e| format!("stale_target: {e}"))?;
+    let shared_focus = {
+        let shared = dev.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.focus.clone()
+    };
+    if fresh_focus != shared_focus {
+        update_shared_after_refusal(dev, None, fresh_focus);
+        return Err(STALE_FOCUS.into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,6 +807,92 @@ mod tests {
         assert_eq!(front_package("null"), None);
         let out = "priority=0 ...\ncom.android.launcher3/.Launcher\n";
         assert_eq!(resolve_package(out).as_deref(), Some("com.android.launcher3"));
+    }
+
+    fn focused_device(serial: &str, policy: crate::config::Policy, focus: &str) -> Device {
+        use std::sync::Arc;
+        use crate::config::DeviceConfig;
+        use crate::device::Shared;
+        use crate::testing::FakeAdb;
+        use freefall_client_core::privacy::TargetBinding;
+
+        let fake = Arc::new(FakeAdb::new());
+        fake.on(
+            "dumpsys window",
+            format!(
+                "  mCurrentFocus=Window{{a1 u0 {focus}}}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n"
+            ),
+        );
+        let cfg = DeviceConfig { serial: serial.into(), policy, ..DeviceConfig::default() };
+        Device {
+            name: "test".into(),
+            cfg,
+            adb: fake.adb(serial),
+            binding: TargetBinding { pid: 1, start_time: 1 },
+            shared: Mutex::new(Shared { focus: Some(focus.into()), size: (640, 800), ..Shared::default() }),
+            boot_id: "boot".into(),
+        }
+    }
+
+    #[test]
+    fn compose_guard_refuses_enter_in_compose_packages_and_allows_other_apps() {
+        for pkg in [
+            "com.whatsapp",
+            "com.google.android.apps.messaging",
+            "org.telegram.messenger",
+            "com.example.chat",
+        ] {
+            let mut dev = focused_device(
+                &format!("s-enter-{pkg}"),
+                crate::config::Policy::Playground,
+                &format!("{pkg}/.Main"),
+            );
+            dev.cfg.extra_compose_packages = vec!["com.example.chat".into()];
+            for code in [66u32, 160u32] {
+                assert_eq!(
+                    check(&dev, &Action::Key { code }),
+                    Err(format!("compose_guard: enter in {pkg}")),
+                    "{pkg} {code}"
+                );
+            }
+            // Non-enter keys still pass the compose guard.
+            assert_eq!(check(&dev, &Action::Key { code: 4 }), Ok(()), "{pkg}");
+        }
+        let settings = focused_device(
+            "s-enter-settings",
+            crate::config::Policy::Playground,
+            "com.android.settings/.Settings",
+        );
+        assert_eq!(check(&settings, &Action::Key { code: 66 }), Ok(()));
+        assert_eq!(check(&settings, &Action::Key { code: 160 }), Ok(()));
+    }
+
+    #[test]
+    fn repeat_tap_rechecks_cheap_rules_and_focus() {
+        let dev = focused_device(
+            "s-repeat-compose",
+            crate::config::Policy::Playground,
+            "com.whatsapp/.Chat",
+        );
+        assert_eq!(
+            check_repeat_tap(&dev, 100, 700),
+            Err("compose_guard: tap in the send area of com.whatsapp".into())
+        );
+        let settings = focused_device(
+            "s-repeat-focus",
+            crate::config::Policy::Playground,
+            "com.android.settings/.Settings",
+        );
+        {
+            let mut sh = settings.shared.lock().unwrap();
+            sh.focus = Some("com.other/.Main".into());
+        }
+        assert_eq!(check_repeat_tap(&settings, 100, 100), Err(STALE_FOCUS.into()));
+        // A focus refusal records the fresh focus for the next frame.
+        assert_eq!(
+            settings.shared.lock().unwrap().focus.as_deref(),
+            Some("com.android.settings/.Settings")
+        );
     }
 
     #[test]

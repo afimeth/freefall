@@ -151,48 +151,64 @@ pub fn parse_component(output: &str) -> Option<String> {
     None
 }
 
-fn resolve_package(dev: &Device, name: &str) -> Result<String, String> {
+/// Resolve a launchable app: returns its package and, for steps 1-2, the
+/// component already resolved while checking that the candidate has a
+/// launcher activity.
+fn resolve_package(dev: &Device, name: &str) -> Result<(String, Option<String>), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("app_not_found".into());
     }
-    // 1. exact package name
-    if valid_package(name) && package_installed(dev, name)? {
-        return Ok(name.to_string());
+    // 1. exact package name, only when it has a launchable activity
+    if valid_package(name)
+        && package_installed(dev, name)?
+        && let Some(component) = resolve_activity_component(dev, name)?
+    {
+        return Ok((name.to_string(), Some(component)));
     }
-    // 2. English aliases: first installed candidate wins
+    // 2. English aliases: first installed candidate with a launchable activity wins
     if let Some(candidates) = alias_candidates(name) {
         for pkg in candidates {
-            if package_installed(dev, pkg)? {
-                return Ok((*pkg).to_string());
+            if package_installed(dev, pkg)?
+                && let Some(component) = resolve_activity_component(dev, pkg)?
+            {
+                return Ok(((*pkg).to_string(), Some(component)));
             }
         }
     }
     // 3. scrcpy list_apps label cache
     let apps = scrcpy::list_apps(dev)?;
-    match_labels(&apps, name)
+    let pkg = match_labels(&apps, name)?;
+    Ok((pkg, None))
 }
 
-fn resolve_activity(dev: &Device, pkg: &str) -> Result<String, String> {
+fn resolve_activity_component(dev: &Device, pkg: &str) -> Result<Option<String>, String> {
     let cmd = format!(
         "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {pkg}"
     );
     let out = dev.adb.shell(&cmd, Duration::from_secs(10)).map_err(|e| format!("resolve_activity_failed: {e}"))?;
-    parse_component(&out).ok_or_else(|| format!("resolve_activity_failed: {pkg}"))
+    Ok(parse_component(&out))
+}
+
+fn resolve_activity(dev: &Device, pkg: &str) -> Result<String, String> {
+    resolve_activity_component(dev, pkg)?.ok_or_else(|| format!("resolve_activity_failed: {pkg}"))
 }
 
 /// Resolve and launch an app on the thread-local current device.
 pub fn open_app(name: &str) -> Result<&'static str, String> {
     let dev = crate::device::current().ok_or_else(|| "no_current_device".to_string())?;
     safety::check_open_allowed_up_front(&dev)?;
-    let pkg = resolve_package(&dev, name)?;
+    let (pkg, resolved_component) = resolve_package(&dev, name)?;
     safety::check(&dev, &Action::Open { package: &pkg })?;
     if let Some(focus) = dev.adb.focus()?
         && front_package(&focus) == Some(pkg.as_str())
     {
         return Ok("noop");
     }
-    let component = resolve_activity(&dev, &pkg)?;
+    let component = match resolved_component {
+        Some(component) => component,
+        None => resolve_activity(&dev, &pkg)?,
+    };
     let safe_component = if component
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/'))
@@ -287,5 +303,109 @@ mod tests {
         let out = "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\ncom.android.settings/.Settings\n";
         assert_eq!(parse_component(out).as_deref(), Some("com.android.settings/.Settings"));
         assert_eq!(parse_component("No activity found"), None);
+    }
+
+    fn fake_device_for_resolution(
+        serial: &str,
+        apps: &str,
+        resolve: impl Fn(&str) -> Option<&'static str> + Send + Sync + 'static,
+    ) -> Device {
+        use std::sync::{Arc, Mutex};
+        use crate::adb::{Adb, AdbRunner};
+        use crate::config::{DeviceConfig, Policy};
+        use crate::device::Shared;
+        use freefall_client_core::privacy::TargetBinding;
+
+        type Resolver = Box<dyn Fn(&str) -> Option<&'static str> + Send + Sync>;
+
+        struct Fake {
+            apps: String,
+            resolve: Resolver,
+        }
+        impl AdbRunner for Fake {
+            fn run(&self, args: &[String], _timeout: Duration) -> Result<Vec<u8>, String> {
+                let cmd = args.get(3).map(String::as_str).unwrap_or("");
+                if args.get(2).map(String::as_str) == Some("shell") {
+                    if let Some(pkg) = cmd.strip_prefix("pm path ") {
+                        return Ok(format!("package:/data/app/{pkg}.apk\n").into_bytes());
+                    }
+                    if let Some(pkg) = cmd.rsplit(' ').next()
+                        && cmd.starts_with("cmd package resolve-activity")
+                    {
+                        return Ok(match (self.resolve)(pkg) {
+                            Some(c) => format!("{c}\n").into_bytes(),
+                            None => b"No activity found\n".to_vec(),
+                        });
+                    }
+                    if cmd.contains("list_apps=true") {
+                        return Ok(self.apps.clone().into_bytes());
+                    }
+                    if cmd == "dumpsys window" {
+                        return Ok(b"  mCurrentFocus=Window{a u0 com.android.launcher3/.Launcher}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n".to_vec());
+                    }
+                }
+                if args.get(2).map(String::as_str) == Some("push") {
+                    return Ok(Vec::new());
+                }
+                Ok(Vec::new())
+            }
+        }
+        let cfg = DeviceConfig {
+            serial: serial.into(),
+            policy: Policy::Playground,
+            scrcpy_server: "/usr/share/scrcpy/scrcpy-server".into(),
+            scrcpy_version: "5.1".into(),
+            ..DeviceConfig::default()
+        };
+        Device {
+            name: "test".into(),
+            cfg,
+            adb: Adb::with_runner(
+                serial,
+                Arc::new(Fake { apps: apps.to_string(), resolve: Box::new(resolve) }),
+            ),
+            binding: TargetBinding { pid: 1, start_time: 1 },
+            shared: Mutex::new(Shared {
+                size: (640, 800),
+                focus: Some("com.android.launcher3/.Launcher".into()),
+                ..Shared::default()
+            }),
+            boot_id: "boot".into(),
+        }
+    }
+
+    #[test]
+    fn skips_installed_candidates_without_a_launchable_activity() {
+        let dev = fake_device_for_resolution(
+            "launch-no-activity-alias",
+            "* Settings com.android.settings\n",
+            |pkg| match pkg {
+                "com.android.calculator2" => Some("com.android.calculator2/.Calculator"),
+                _ => None,
+            },
+        );
+        let (pkg, component) = resolve_package(&dev, "calculator").unwrap();
+        assert_eq!(pkg, "com.android.calculator2");
+        assert_eq!(component.as_deref(), Some("com.android.calculator2/.Calculator"));
+
+        let dev = fake_device_for_resolution(
+            "launch-no-activity-any",
+            "* Settings com.android.settings\n",
+            |_| None,
+        );
+        assert_eq!(resolve_package(&dev, "com.android.calculator2"), Err("app_not_found".into()));
+        assert_eq!(resolve_package(&dev, "calculator"), Err("app_not_found".into()));
+    }
+
+    #[test]
+    fn falls_through_to_the_label_cache_when_installed_candidates_are_not_launchable() {
+        let dev = fake_device_for_resolution(
+            "launch-no-activity-label",
+            "* Hesap Makinesi com.example.calc\n",
+            |pkg| (pkg == "com.example.calc").then_some("com.example.calc/.Main"),
+        );
+        let (pkg, component) = resolve_package(&dev, "hesap makinesi").unwrap();
+        assert_eq!(pkg, "com.example.calc");
+        assert_eq!(component, None);
     }
 }

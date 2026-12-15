@@ -79,7 +79,8 @@ impl AndroidCapture {
     }
 
     fn screen_on(&self) -> bool {
-        match self.dev.adb.shell("dumpsys power", DISPLAY_QUERY_TIMEOUT) {
+        let cmd = "dumpsys power | grep -E 'mWakefulness=|Display Power: state='";
+        match self.dev.adb.shell(cmd, DISPLAY_QUERY_TIMEOUT) {
             Ok(out) => parse_screen_on(&out),
             Err(_) => true,
         }
@@ -240,4 +241,41 @@ pub fn parse_screen_on(text: &str) -> bool {
             || line.starts_with("Display Power: state=OFF")
     });
     !asleep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DeviceConfig;
+    use crate::device::Device;
+    use crate::testing::FakeAdb;
+    use freefall_client_core::privacy::TargetBinding;
+
+    #[test]
+    fn windows_filters_dumpsys_power_on_the_device() {
+        let fake = Arc::new(FakeAdb::new());
+        fake.on("dumpsys power", "mWakefulness=Awake\nDisplay Power: state=ON\n");
+        let dev = Arc::new(Device {
+            name: "test".into(),
+            cfg: DeviceConfig { serial: "capture-filter".into(), ..DeviceConfig::default() },
+            adb: fake.adb("capture-filter"),
+            binding: TargetBinding { pid: 1, start_time: 1 },
+            shared: std::sync::Mutex::new(crate::device::Shared {
+                size: (640, 800),
+                ..crate::device::Shared::default()
+            }),
+            boot_id: "boot".into(),
+        });
+        let cap = AndroidCapture::new(dev);
+        assert!(cap.windows()[0].on_screen);
+        let calls = fake.calls();
+        let shell = calls
+            .iter()
+            .find_map(|a| (a.get(2).map(String::as_str) == Some("shell")).then(|| a.get(3).cloned()).flatten())
+            .expect("shell call");
+        assert_eq!(
+            shell,
+            "dumpsys power | grep -E 'mWakefulness=|Display Power: state='"
+        );
+    }
 }

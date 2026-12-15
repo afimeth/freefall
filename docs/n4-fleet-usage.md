@@ -164,7 +164,8 @@ settings` routes to the Oppo and "which screen?" lists `oppo:phone`,
   `open_allow`, `reconnect_hook`, `compose_guard_px`,
   `extra_compose_packages`, `extra_deny_labels`, and `enabled = false` to skip
   a device.
-- Tokens: one per device, `freefall fleet token NAME > ~/.config/freefall/fleet-token-NAME`
+- Tokens: one per device,
+  `(umask 077; ~/Projects/freefall-n4/.venv/bin/freefall fleet token NAME > ~/.config/freefall/fleet-token-NAME)`
   (mode 0600), with the hash in msi's `[fleet.tokens]`. Adding a token needs a
   brain restart (monster reconnects on its own). A `mode = "drive"` device also
   needs `[client] allow_headless_drive = true` in `~/.config/freefall/client.toml`

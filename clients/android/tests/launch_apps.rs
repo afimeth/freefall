@@ -256,12 +256,18 @@ fn already_front_app_is_a_noop() {
         if cmd == "pm path com.android.settings" {
             return Ok(b"package:/system/app/Settings/Settings.apk\n".to_vec());
         }
+        if cmd.starts_with("cmd package resolve-activity") {
+            return Ok(b"com.android.settings/.Settings\n".to_vec());
+        }
         Ok(Vec::new())
     });
     device::set_current(dev);
     assert_eq!(launch::open_app("Settings"), Ok("noop"));
     let cmds = shells(&calls);
-    assert!(!cmds.iter().any(|c| c.starts_with("resolve") || c.starts_with("am start") || c.starts_with("cmd package resolve-activity")), "{cmds:?}");
+    assert!(
+        !cmds.iter().any(|c| c.starts_with("am start") || c.contains("list_apps=true")),
+        "{cmds:?}"
+    );
 }
 
 #[test]
@@ -273,6 +279,9 @@ fn launch_runs_policy_keyguard_and_deny_list_checks() {
         }
         if cmd == "pm path com.whatsapp" {
             return Ok(b"package:/data/app/whatsapp.apk\n".to_vec());
+        }
+        if cmd.starts_with("cmd package resolve-activity") {
+            return Ok(b"com.whatsapp/.Main\n".to_vec());
         }
         Ok(Vec::new())
     });
@@ -288,6 +297,9 @@ fn launch_runs_policy_keyguard_and_deny_list_checks() {
         if cmd == "pm path com.android.settings" {
             return Ok(b"package:/system/app/Settings.apk\n".to_vec());
         }
+        if cmd.starts_with("cmd package resolve-activity") {
+            return Ok(b"com.android.settings/.Settings\n".to_vec());
+        }
         Ok(Vec::new())
     });
     device::set_current(dev);
@@ -301,6 +313,9 @@ fn launch_runs_policy_keyguard_and_deny_list_checks() {
         }
         if cmd == "pm path com.android.settings" {
             return Ok(b"package:/system/app/Settings.apk\n".to_vec());
+        }
+        if cmd.starts_with("cmd package resolve-activity") {
+            return Ok(b"com.android.settings/.Settings\n".to_vec());
         }
         Ok(Vec::new())
     });

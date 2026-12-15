@@ -1,6 +1,11 @@
 //! Android input: `PlannedEvent` to gestures, scrcpy control or adb fallback,
 //! and the safe entry points shared with the accessibility backend.
 
+// `feature = "test-stub"` is optional and only used by test builds; the
+// manifest is owned elsewhere, so allow the cfg check here.
+#![allow(unexpected_cfgs)]
+
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -352,6 +357,7 @@ fn inject_scroll(dev: &Device, x: i32, y: i32, dx: i64, dy: i64) -> Result<&'sta
 
 /// One call made through the safe input entry points (tests only).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputCall {
     Tap {
@@ -366,12 +372,14 @@ pub enum InputCall {
 
 /// A recorded call and when it happened (tests only).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedCall {
     pub call: InputCall,
     pub at: Instant,
 }
 
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
 thread_local! {
     static TEST_STUB: RefCell<bool> = const { RefCell::new(false) };
     static TEST_CALLS: RefCell<Vec<RecordedCall>> = const { RefCell::new(Vec::new()) };
@@ -380,40 +388,48 @@ thread_local! {
 }
 
 /// Let this thread's `safe_tap`/`safe_text` record calls and return without
-/// touching a device (accessibility tests).
+/// touching a device (accessibility tests). Only test/debug builds compile
+/// this bypass; release binaries have no path that skips `safety::check`.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
 pub fn enable_test_stub() {
     TEST_STUB.with(|stub| *stub.borrow_mut() = true);
 }
 
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
 fn test_stub_enabled() -> bool {
     TEST_STUB.with(|stub| *stub.borrow())
 }
 
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
 fn record_test_call(call: InputCall) {
     TEST_CALLS.with(|calls| calls.borrow_mut().push(RecordedCall { call, at: Instant::now() }));
 }
 
 /// Take and clear the calls recorded on this thread.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
 pub fn take_calls() -> Vec<RecordedCall> {
     TEST_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
 }
 
 /// Make the next stubbed `safe_tap` on this thread return `err`.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
 pub fn fail_next_tap(err: &str) {
     NEXT_TAP_ERROR.with(|e| *e.borrow_mut() = Some(err.to_string()));
 }
 
 /// Make the next stubbed `safe_text` on this thread return `err`.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-stub", debug_assertions))]
 pub fn fail_next_text(err: &str) {
     NEXT_TEXT_ERROR.with(|e| *e.borrow_mut() = Some(err.to_string()));
 }
 
 /// Tap at device pixels after every safety check.
 pub fn safe_tap(dev: &Device, x: i32, y: i32, node: Option<&crate::device::UiNode>) -> Result<&'static str, String> {
+    #[cfg(any(test, feature = "test-stub", debug_assertions))]
     if test_stub_enabled() {
         record_test_call(InputCall::Tap { x, y, node: node.cloned() });
         if let Some(err) = NEXT_TAP_ERROR.with(|e| e.borrow_mut().take()) {
@@ -439,6 +455,7 @@ pub fn safe_key(dev: &Device, keycode: u32, meta: u32) -> Result<&'static str, S
 
 /// Text after every safety check.
 pub fn safe_text(dev: &Device, text: &str) -> Result<&'static str, String> {
+    #[cfg(any(test, feature = "test-stub", debug_assertions))]
     if test_stub_enabled() {
         record_test_call(InputCall::Text { text: text.to_string() });
         if let Some(err) = NEXT_TEXT_ERROR.with(|e| e.borrow_mut().take()) {
@@ -493,15 +510,17 @@ impl Input for AndroidInput {
                     let paired = !long
                         && last_tap.is_some_and(|(at, pos)| near(pos, (x, y)) && at.elapsed() < want);
                     if paired {
-                        // The first tap of the pair passed every safety check;
-                        // the second runs within 80 ms, before the first tap's
-                        // effect can be captured. Checking it again would wait
-                        // for a fresh screencap and usually refuse it as stale.
+                        // The second tap of a same-spot pair runs within 80 ms
+                        // of the first, before the first tap's effect can be
+                        // captured, so skip only the screencap compare. Policy,
+                        // keyguard, compose guard, deny labels and a fresh focus
+                        // check still run before injecting.
                         let at = last_tap.map(|(at, _)| at).unwrap_or_else(Instant::now);
                         let elapsed = at.elapsed();
                         if elapsed < want {
                             std::thread::sleep(want - elapsed);
                         }
+                        safety::check_repeat_tap(dev, x, y)?;
                         let v = inject_tap(dev, x, y, false)?;
                         last_tap = Some((Instant::now(), (x, y)));
                         v
@@ -696,6 +715,104 @@ mod tests {
             scroll_steps(-40 * 1001),
             Err("bad_command: scroll distance too large".into())
         );
+    }
+
+    #[test]
+    fn second_tap_rechecks_focus_and_refuses_when_the_front_app_changes() {
+        use std::sync::Mutex;
+        use crate::adb::{Adb, AdbRunner};
+        use crate::config::{DeviceConfig, Policy};
+        use crate::device::Shared;
+        use freefall_client_core::privacy::TargetBinding;
+
+        struct Runner {
+            calls: Arc<Mutex<Vec<Vec<String>>>>,
+            focus: Arc<Mutex<String>>,
+            png: Vec<u8>,
+        }
+        impl AdbRunner for Runner {
+            fn run(&self, args: &[String], _timeout: Duration) -> Result<Vec<u8>, String> {
+                self.calls.lock().unwrap().push(args.to_vec());
+                let cmd = args.get(3).map(String::as_str);
+                if args.get(2).map(String::as_str) == Some("shell") {
+                    match cmd {
+                        Some("dumpsys window") => {
+                            let f = self.focus.lock().unwrap().clone();
+                            return Ok(format!(
+                                "  mCurrentFocus=Window{{a1 u0 {f}}}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n"
+                            )
+                            .into_bytes());
+                        }
+                        Some("input tap 10 11") => {
+                            *self.focus.lock().unwrap() = "com.other/.Main".into();
+                            return Ok(Vec::new());
+                        }
+                        _ => return Ok(Vec::new()),
+                    }
+                }
+                if args.get(2).map(String::as_str) == Some("exec-out")
+                    && cmd == Some("screencap -p")
+                {
+                    return Ok(self.png.clone());
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 640, 800);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&vec![100u8; 640 * 800]).unwrap();
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let focus = Arc::new(Mutex::new("com.example/.Main".to_string()));
+        let adb = Adb::with_runner(
+            "input-repeat-focus",
+            Arc::new(Runner { calls: calls.clone(), focus, png }),
+        );
+        let dev = Arc::new(Device {
+            name: "test".into(),
+            cfg: DeviceConfig {
+                serial: "input-repeat-focus".into(),
+                policy: Policy::Playground,
+                ..DeviceConfig::default()
+            },
+            adb,
+            binding: TargetBinding { pid: 1, start_time: 1 },
+            shared: Mutex::new(Shared {
+                size: (640, 800),
+                last_thumb: Some(crate::device::Thumb { w: 80, h: 100, px: vec![100; 8000] }),
+                focus: Some("com.example/.Main".into()),
+                ..Shared::default()
+            }),
+            boot_id: "boot".into(),
+        });
+        scrcpy::force_adb_input(&dev);
+        let mut input = AndroidInput::new(dev);
+        let err = input
+            .post(
+                &[
+                    PlannedEvent::MouseMove { x: 10.0, y: 11.0 },
+                    PlannedEvent::MouseDown { button: Button::Left },
+                    PlannedEvent::MouseUp { button: Button::Left },
+                    PlannedEvent::MouseDown { button: Button::Left },
+                    PlannedEvent::MouseUp { button: Button::Left },
+                ],
+                Mode::Drive,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err, safety::STALE_FOCUS);
+        let taps = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.get(3).map(String::as_str) == Some("input tap 10 11"))
+            .count();
+        assert_eq!(taps, 1, "the refused second tap must not be injected");
     }
 
     #[test]

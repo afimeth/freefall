@@ -4,15 +4,7 @@
 //! This crate owns the shared contract (`device.rs`, `adb.rs`, `testing.rs`),
 //! the config parser, the per-device supervisor and the command line entry.
 //! The capture, input and UI-tree backends live in their own modules and are
-//! wired into [`device_setup`] once they land.
-
-// These workspace-pinned dependencies belong to the Android backends
-// (`jpeg-encoder` for frames, `png` for screencap, `roxmltree` for
-// uiautomator XML). They are listed here now so package A/B/C branch from the
-// same manifest; the backend modules use them when wired.
-use jpeg_encoder as _;
-use png as _;
-use roxmltree as _;
+//! wired into [`device_setup`].
 
 pub mod adb;
 pub mod ax;
