@@ -9,8 +9,8 @@ use freefall_android::adb::{Adb, AdbRunner};
 use freefall_android::config::{AndroidConfig, DeviceConfig, Policy};
 use freefall_android::device::{self, stand_in_binding};
 use freefall_android::supervisor::{
-    HOOK_EVERY, Hooks, Job, Outcome, RETRY_S, StopReason, classify_error, drive_allowed, supervise,
-    wait_delay, wait_online,
+    HOOK_EVERY, Hooks, Job, Outcome, RETRY_S, StopReason, TCP_OFFLINE_RESET, classify_error,
+    drive_allowed, supervise, wait_delay, wait_online,
 };
 use freefall_android::testing::FakeAdb;
 use freefall_android::{device_args, setup_from};
@@ -100,11 +100,13 @@ fn capture_ended_restarts_with_a_new_boot_binding_and_stops_are_cleaned_up() {
 fn ok_sessions_restart_after_the_retry_delay_until_stopped() {
     let fake = online_fake();
     let runs = Arc::new(AtomicUsize::new(0));
+    let shutdowns = Arc::new(AtomicUsize::new(0));
     let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let runs_c = runs.clone();
     let stop_c = stop.clone();
     let sleeps_c = sleeps.clone();
+    let shutdown_c = shutdowns.clone();
     let hooks = Hooks::new(
         move |_, _| {
             let n = runs_c.fetch_add(1, Ordering::SeqCst);
@@ -113,7 +115,9 @@ fn ok_sessions_restart_after_the_retry_delay_until_stopped() {
             }
             Ok(())
         },
-        |_| {},
+        move |_| {
+            shutdown_c.fetch_add(1, Ordering::SeqCst);
+        },
     )
     .with_sleep(move |d| sleeps_c.lock().unwrap().push(d))
     .with_adb(move |serial, _| Adb::with_runner(serial, fake.clone()));
@@ -121,6 +125,11 @@ fn ok_sessions_restart_after_the_retry_delay_until_stopped() {
     let reason = supervise(job("tab", "100.68.242.35:5555"), stop, &hooks);
     assert_eq!(reason, StopReason::Stopped);
     assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        shutdowns.load(Ordering::SeqCst),
+        2,
+        "an Ok session runs the shutdown hook before the retry delay, plus the final stop"
+    );
     assert!(sleeps.lock().unwrap().iter().any(|d| *d <= Duration::from_secs(RETRY_S)));
 }
 
@@ -212,6 +221,10 @@ fn error_classification_matches_the_supervisor_rules() {
     assert_eq!(classify_error("device backend token error"), Outcome::Fatal);
     assert_eq!(classify_error("capture_stale: adb offline"), Outcome::Restart);
     assert_eq!(classify_error("adb_offline: timed out"), Outcome::Restart);
+    assert_eq!(
+        classify_error("adb_timeout: /usr/bin/adb timed out after 5.0s"),
+        Outcome::Restart
+    );
 }
 
 #[test]
@@ -261,6 +274,51 @@ fn wait_online_connects_tcp_serials_and_records_backoff() {
     let calls = runner.calls.lock().unwrap();
     assert_eq!(calls.iter().filter(|c| c.contains("connect ")).count(), 3);
     assert_eq!(calls.iter().filter(|c| c.contains("get-state")).count(), 3);
+}
+
+#[test]
+fn wait_online_disconnects_a_tcp_serial_stuck_offline_and_reconnects() {
+    struct StuckOffline {
+        states: AtomicUsize,
+        calls: Mutex<Vec<String>>,
+    }
+    impl AdbRunner for StuckOffline {
+        fn run(&self, args: &[String], _timeout: Duration) -> Result<Vec<u8>, String> {
+            let joined = args.join(" ");
+            self.calls.lock().unwrap().push(joined.clone());
+            if joined.starts_with("disconnect ") {
+                Ok(b"disconnected 100.68.242.35:5555\n".to_vec())
+            } else if joined.starts_with("connect ") {
+                Ok(b"connected to 100.68.242.35:5555\n".to_vec())
+            } else if joined.contains("get-state") {
+                let n = self.states.fetch_add(1, Ordering::SeqCst);
+                if (n as u32) < TCP_OFFLINE_RESET {
+                    Ok(b"offline\n".to_vec())
+                } else {
+                    Ok(b"device\n".to_vec())
+                }
+            } else {
+                Err(format!("unexpected: {joined}"))
+            }
+        }
+    }
+    let runner = Arc::new(StuckOffline { states: AtomicUsize::new(0), calls: Mutex::new(Vec::new()) });
+    let adb = Adb::with_runner("100.68.242.35:5555", runner.clone());
+    let stop = AtomicBool::new(false);
+    let mut last_hook = None;
+    let j = job("tab", "100.68.242.35:5555");
+    assert!(wait_online(&adb, &j.cfg, &stop, &|_| {}, &mut last_hook));
+    let calls = runner.calls.lock().unwrap();
+    let disconnects: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.as_str() == "disconnect 100.68.242.35:5555")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(disconnects.len(), 1, "{calls:?}");
+    assert!(calls[disconnects[0] + 1].starts_with("connect "), "{calls:?}");
+    let get_states = calls.iter().filter(|c| c.contains("get-state")).count();
+    assert_eq!(get_states, TCP_OFFLINE_RESET as usize + 1, "{calls:?}");
 }
 
 #[test]

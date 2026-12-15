@@ -4,8 +4,9 @@
 //! - An ended capture (`capture_ended: ...`, including a rebooted device whose
 //!   boot id changed) stops the server for that device and starts the loop
 //!   again with a fresh stand-in binding.
-//! - An adb failure outside the fleet loop (`adb_offline`, `capture_stale`)
-//!   also runs the shutdown hook and restarts the device after `RETRY_S`.
+//! - An adb failure outside the fleet loop (`adb_offline`, `adb_timeout`,
+//!   `capture_stale`) also runs the shutdown hook and restarts the device after
+//!   `RETRY_S`.
 //! - A rejected token (`AUTH_REJECTED`) stops that device for good.
 //! - A config/policy refusal (drive mode without `allow_headless_drive`, a bad
 //!   token file) stops that device for good with `StopReason::Config`; other
@@ -25,7 +26,7 @@ use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args};
 use freefall_client_core::transport::AUTH_REJECTED;
 
-use crate::adb::{ADB_OFFLINE, Adb, AdbState};
+use crate::adb::{ADB_OFFLINE, ADB_TIMEOUT, Adb, AdbState};
 use crate::config::{AndroidConfig, DeviceConfig};
 use crate::device::{Device, Shared, parse_wm_size, set_current, stand_in_binding};
 
@@ -35,6 +36,9 @@ pub const RETRY_S: u64 = 5;
 pub const WAIT_BACKOFF_S: [u64; 6] = [2, 4, 8, 16, 32, 60];
 /// The optional reconnect_hook runs at most this often.
 pub const HOOK_EVERY: Duration = Duration::from_secs(300);
+/// Consecutive `offline` get-state results on a TCP serial before `wait_online`
+/// disconnects its own serial and reconnects it.
+pub const TCP_OFFLINE_RESET: u32 = 3;
 
 /// One device to supervise: its name, config and the shared `[android]` config.
 #[derive(Debug, Clone)]
@@ -136,12 +140,16 @@ fn is_config_error(err: &str) -> bool {
 }
 
 /// Classify a `run_fleet` error: a rejected token stops, `capture_ended` and
-/// adb offline/stale errors restart with a fresh setup, config/policy errors
-/// stop with `Config`, everything else is fatal for this device.
+/// adb offline/timeout/stale errors restart with a fresh setup, config/policy
+/// errors stop with `Config`, everything else is fatal for this device.
 pub fn classify_error(err: &str) -> Outcome {
     if err.starts_with(AUTH_REJECTED) {
         Outcome::AuthRejected
-    } else if is_fatal(err) || err.starts_with(ADB_OFFLINE) || err.starts_with("capture_stale") {
+    } else if is_fatal(err)
+        || err.starts_with(ADB_OFFLINE)
+        || err.starts_with(ADB_TIMEOUT)
+        || err.starts_with("capture_stale")
+    {
         Outcome::Restart
     } else if is_config_error(err) {
         Outcome::Config
@@ -170,15 +178,8 @@ fn check_drive(cfg: &DeviceConfig, client_toml: Option<&std::path::Path>) -> Res
     if cfg.mode != Mode::Drive {
         return Ok(());
     }
-    let fallback;
-    let path = match client_toml {
-        Some(p) => p,
-        None => {
-            fallback = runner::config_path("client.toml")
-                .ok_or_else(|| "drive mode needs a config directory for client.toml".to_string())?;
-            &fallback
-        }
-    };
+    let path = client_toml
+        .ok_or_else(|| "drive mode needs a config directory for client.toml".to_string())?;
     drive_allowed(cfg, path)
 }
 
@@ -272,6 +273,7 @@ pub fn wait_online(
 ) -> bool {
     let mut attempt = 0u32;
     let mut last_state: Option<AdbState> = None;
+    let mut offline_streak = 0u32;
     loop {
         if stop.load(Ordering::SeqCst) {
             return false;
@@ -282,6 +284,21 @@ pub fn wait_online(
         let state = adb.state();
         if state == AdbState::Device {
             return true;
+        }
+        if is_tcp_serial(&cfg.serial) {
+            if state == AdbState::Offline {
+                offline_streak = offline_streak.saturating_add(1);
+                if offline_streak >= TCP_OFFLINE_RESET {
+                    eprintln!(
+                        "android: {}: adb still offline after {} checks; disconnecting to recover transport",
+                        cfg.serial, offline_streak
+                    );
+                    let _ = adb.disconnect();
+                    offline_streak = 0;
+                }
+            } else {
+                offline_streak = 0;
+            }
         }
         if last_state != Some(state) {
             let label = match state {
@@ -372,7 +389,9 @@ pub fn supervise(job: Job, stop: Arc<AtomicBool>, hooks: &Hooks) -> StopReason {
             return StopReason::Stopped;
         }
         match result {
-            Ok(()) => {}
+            Ok(()) => {
+                (hooks.shutdown)(&job.name);
+            }
             Err(e) => match classify_error(&e) {
                 Outcome::AuthRejected => {
                     eprintln!("android: {}: token rejected", job.name);
@@ -435,6 +454,10 @@ mod tests {
         assert_eq!(classify_error("capture_ended: adb device gone (s)"), Outcome::Restart);
         assert_eq!(classify_error("capture_stale: adb offline"), Outcome::Restart);
         assert_eq!(classify_error(&format!("{ADB_OFFLINE}: adb timed out")), Outcome::Restart);
+        assert_eq!(
+            classify_error("adb_timeout: /usr/bin/adb timed out after 5.0s"),
+            Outcome::Restart
+        );
         assert_eq!(
             classify_error("/tmp/fleet-token-tab does not hold a fleet token (hex from `freefall fleet token`)"),
             Outcome::Config

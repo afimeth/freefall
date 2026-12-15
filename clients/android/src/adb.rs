@@ -231,6 +231,22 @@ impl Adb {
         Ok(())
     }
 
+    /// `adb disconnect SERIAL` for this handle's own serial only. A TCP
+    /// transport stuck in `offline` needs this before `connect` can recover it.
+    pub fn disconnect(&self) -> Result<(), String> {
+        let args = vec!["disconnect".to_string(), self.serial.clone()];
+        let out = self.call(&args, Duration::from_secs(10))?;
+        let text = String::from_utf8_lossy(&out);
+        let lower = text.to_ascii_lowercase();
+        if ["failed", "cannot", "unable", "refused", "timed out", "no route"]
+            .iter()
+            .any(|m| lower.contains(m))
+        {
+            return Err(format!("adb disconnect {}: {}", self.serial, text.trim()));
+        }
+        Ok(())
+    }
+
     /// Run a shell command; its stdout as a trimmed string.
     pub fn shell(&self, cmd: &str, timeout: Duration) -> Result<String, String> {
         let out = self.device(&["shell", cmd], timeout).map_err(offline_error)?;
@@ -436,6 +452,19 @@ mod tests {
         let e = fake.adb("s").shell("uiautomator dump", Duration::from_secs(10)).unwrap_err();
         assert!(e.starts_with(ADB_TIMEOUT), "{e}");
         assert!(!e.starts_with(ADB_OFFLINE), "{e}");
+    }
+
+    #[test]
+    fn disconnect_targets_only_this_handles_serial() {
+        use crate::testing::FakeAdb;
+        use std::sync::Arc;
+
+        let fake = Arc::new(FakeAdb::new().on("disconnect 10.0.0.2:5555", "disconnected 10.0.0.2:5555\n"));
+        let adb = fake.adb("10.0.0.2:5555");
+        assert!(adb.disconnect().is_ok());
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], ["disconnect", "10.0.0.2:5555"]);
     }
 
     #[test]
