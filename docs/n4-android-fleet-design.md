@@ -78,7 +78,7 @@ clients/android/
   src/device.rs           Device, Shared state, UiNode, CachedTree, Thumb, binding, ProcessProbe, thread-local current device
   src/adb.rs              Adb runner (timeouts, connect, shell, exec-out, push, forward, focus, boot id) + AdbRunner trait
   src/testing.rs          FakeAdb (canned outputs by argument pattern) for every package's tests
-  src/capture.rs          Capture impl: screencap PNG -> scale -> JPEG; display bounds; screen-on; thumbnails
+  src/capture.rs          Capture impl: screencap | gzip -1 -> raw decode -> scale -> JPEG; display bounds; screen-on; thumbnails
   src/image.rs            PNG decode, box downscale, grayscale thumbnail, JPEG encode
   src/input.rs            Input impl: PlannedEvent -> taps/swipes/keys/text; safe_tap/safe_key/safe_text
   src/scrcpy.rs           control-only scrcpy-server client (start, forward, messages, stop)
@@ -212,11 +212,14 @@ to, so each device uses a **stand-in binding** that covers the whole screen:
 
 ## 4. Capture
 
-### 4.1 v1: periodic `screencap -p`
+### 4.1 v1: periodic `screencap | gzip -1` (raw decode)
 
 - `grab(1, plan)`:
-  1. `adb -s S exec-out screencap -p` with a 6 s timeout.
-  2. Decode the PNG (`png` crate; RGBA8 or RGB8, strip alpha).
+  1. `adb -s S exec-out "screencap | gzip -1"` with a 6 s timeout.
+  2. Decode the gzip payload, then the raw screencap header (little-endian width,
+     height, format and, on Android 10+, colorspace: 16 bytes; 12 bytes on older
+     releases). Formats 1/2 are RGBA/RGBX, 3 is RGB_888, 4 is RGB_565 and 5 is
+     BGRA_8888. A plain PNG or raw payload is still accepted (older output, tests).
   3. Box-downscale to `max_edge` on the long side and encode a JPEG at `jpeg_quality`.
   - Region and keep are always the full screen (the stand-in window), so no masking or
     cropping is needed. Assert that `plan.region` equals `[0, 0, w, h]`, else
@@ -227,13 +230,14 @@ to, so each device uses a **stand-in binding** that covers the whole screen:
     fingerprint),
   - `frame_map` (frame px to device px, `sx = w_dev / w_jpeg`),
   - `focus` (from `adb.focus()`, read right after the screencap).
-- Raw `screencap` (16-byte header w, h, format, colorspace) was slower than PNG over the
-  tailnet (5.3 s against 1.15 s on the tab), so PNG it is.
+- Raw `screencap` piped through `gzip -1` on the device is faster than PNG over the
+  tailnet: measured on the tab at 2.04 s and 6.28 MB gzip, against about 4.75 s for the
+  PNG (about 2.3x faster). Oppo over USB takes 0.71 s / 0.90 MB; the mediabox 0.98 s.
 - FLAG_SECURE windows come back black. That is fine: nothing secret is sent.
 - Frames are sent only while the brain has focused the machine (`fleet.focus{active}`),
   at most one per second plus one after each command batch. That is core behaviour and
-  needs no change. With a ~1 s screencap, the effective rate on the tab is about one
-  frame every 1.1-2 s.
+  needs no change. With a ~2 s screencap on the tab, the effective rate is about one
+  frame every 2.1-2.5 s.
 
 ### 4.2 Errors
 
@@ -242,7 +246,7 @@ to, so each device uses a **stand-in binding** that covers the whole screen:
 | adb command fails while the device is `offline`/missing, for less than `gone_after_s` | `capture_stale: adb offline (SERIAL)` | session error; `run_fleet` reconnects with backoff |
 | offline for `gone_after_s` or longer | `capture_ended: adb device gone (SERIAL)` | `run_fleet` returns; supervisor waits for adb, then restarts (machine leaves the roster meanwhile) |
 | boot id changed | `capture_ended: device rebooted` | as above, with a fresh binding |
-| PNG decode failed, empty output | `capture_stale: bad screencap (...)` | reconnect |
+| screencap decode failed (gzip/raw/PNG), empty output | `capture_stale: bad screencap (...)` | reconnect |
 | screen off | no error; `windows()` reports `on_screen=false` | no frame, logged |
 
 ### 4.3 Later: the scrcpy video stream (not in v1)
@@ -386,9 +390,9 @@ Checks, in order. The first failure refuses, with the error as the command resul
 6. **Deny labels.** For `Tap`, take `node` (element press), else the node under (x, y) in the latest `CachedTree` whose fingerprint matches the current screen. If that node, or its clickable ancestor, has text or content-desc matching (case- and diacritic-insensitive, whole word): `send`, `gönder`, `call`, `ara`, `buy`, `satın al`, `pay`, `öde`, `purchase`, `subscribe`, `abone ol`, `install`, `yükle`, `sign out`, `çıkış yap`, `remove account`, `hesabı kaldır`, `delete`, `sil`, `reset`, `sıfırla`, plus `extra_deny_labels`: refuse with `deny_label: "Send"`. Settings changes cannot be detected in general. The test plans (section 10) avoid them, and toggles (checkable nodes) inside `com.android.settings` are refused as a narrow rule.
 7. **Fresh capture before every tap or swipe:**
    - Read `adb.focus()`. If it differs from `Shared.focus` (recorded at the last sent frame): `stale_target: front app changed since the frame`.
-   - Take a fresh `screencap -p` and build its 1/8 grayscale thumbnail. Compare it with `Shared.last_thumb` in a 31x31-cell window around the tap point (in thumbnail cells). If the mean absolute difference is over 12/255: `stale_target: screen changed under the tap point since the frame`. Swipes compare windows around both ends.
+   - Take a fresh `screencap | gzip -1` (raw decode, section 4.1) and build its 1/8 grayscale thumbnail. Compare it with `Shared.last_thumb` in a 31x31-cell window around the tap point (in thumbnail cells). If the mean absolute difference is over 12/255: `stale_target: screen changed under the tap point since the frame`. Swipes compare windows around both ends.
    - On refusal, update `Shared` from the fresh capture. The brain gets a new frame after the batch anyway (core sends one after each command batch).
-   - This costs about one screencap (~1 s) per tap. Phone safety wins over speed here.
+   - This costs about one screencap per tap (0.7 s on oppo over USB, about 2 s on the tab). Phone safety wins over speed here.
    - Element presses also do this. Their fresh uiautomator dump (section 7) checks the element, and the fresh capture checks the pixels.
 
 Rules 3-7 are pure functions over (state, fixture output) with unit tests, and every
@@ -628,7 +632,7 @@ pub struct BootProbe(pub Arc<Device>);  impl ProcessProbe for BootProbe { .. }
 
 | Key | Owns | Delivers |
 |---|---|---|
-| **A capture** | `clients/android/src/capture.rs`, `src/image.rs`, `tests/capture_*.rs`, `examples/capture_probe.rs` | `pub struct AndroidCapture` implementing `Capture` (screencap PNG to JPEG, display bounds/rotation, screen-on window, Shared updates, the error table in 4.2); `image::{decode_png, downscale, thumb, to_jpeg}`; `pub fn fresh_thumb(dev) -> Result<Thumb, String>` for safety rule 7. Live: capture tab and mediabox (read-only), timings printed by the probe. |
+| **A capture** | `clients/android/src/capture.rs`, `src/image.rs`, `tests/capture_*.rs`, `examples/capture_probe.rs` | `pub struct AndroidCapture` implementing `Capture` (gzip-compressed raw screencap to JPEG, display bounds/rotation, screen-on window, Shared updates, the error table in 4.2); `image::{decode_png, decode_raw_screencap, downscale, thumb, to_jpeg}`; `pub fn fresh_thumb(dev) -> Result<Thumb, String>` for safety rule 7. Live: capture tab and mediabox (read-only), timings printed by the probe. |
 | **B input + open + safety** | `src/input.rs`, `src/scrcpy.rs`, `src/keys.rs`, `src/launch.rs`, `src/safety.rs`, `tests/input_*.rs`, `tests/launch_*.rs`, `tests/safety_*.rs`, `examples/input_probe.rs` | `pub struct AndroidInput` implementing `Input`; `safe_tap/safe_swipe/safe_key/safe_text` (5.3); the scrcpy control client with lifecycle and adb-input fallback; `launch::open_app` (section 8); `safety::check` (section 6). Uses `capture::fresh_thumb` (A) behind a function signature; stub it until A lands. Live: tab open Settings/Calculator then HOME; the Oppo once it is back. Stop every server it started. |
 | **C uitree + ax** | `src/uitree.rs`, `src/ax.rs`, `tests/uitree_*.rs`, `tests/ax_*.rs`, `tests/fixtures/uiautomator/*.xml`, `examples/uitree_probe.rs` | Dump, parse with roxmltree, the background worker and fingerprint matching (7.1); `pub struct AndroidAx` implementing `Accessibility` with the 7.2 mapping and 7.3 `act` through `input::safe_tap/safe_text` (B; stub until it lands). Live: tree on tab and mediabox (read-only), dump timings. |
 | **D fleet/main/config + brain** | `clients/Cargo.toml`, `clients/Cargo.lock`, `clients/android/Cargo.toml`, `src/lib.rs`, `src/main.rs`, `src/config.rs`, `src/supervisor.rs`, `src/device.rs`, `src/adb.rs`, `src/testing.rs`, `tests/config_*.rs`, `tests/supervisor_*.rs`, `scripts/n4/systemd/freefall-android.service`, `docs/n4-fleet-usage.md` (Android section), `src/freefall/brain/prompt.py`, `src/freefall/act/keys.py`, `tests/` (Python, prompt/keys only) | The contract commit first; then the config parser (section 2), `device_setup()` building `RealSetup` from A/B/C, the supervisor (section 9), signals and exit codes, `--check`, the systemd unit, the brain's Android prompt and the `back` alias with pytest coverage. The final wiring of A+B+C into `device_setup` happens here after they land. |

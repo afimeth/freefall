@@ -196,8 +196,10 @@ pub fn stand_in_binding(serial: &str, boot_id: &str) -> TargetBinding {
 
 /// A 64-bit hash of (focus, thumbnail quantised to 16 levels), for cache
 /// validity. The same screen at the same focus gives the same value. The
-/// top 3% of the screen (the status bar, where a live clock or network-rate
+/// top 5% of the screen (the status bar, where a live clock or network-rate
 /// indicator ticks) is excluded so it does not invalidate every tree dump.
+/// On a 1600-px-tall screen that is 80 px, covering the oppo status bar
+/// (text reaches about y=44) and the tab's 48 px status bar.
 pub fn fingerprint(focus: &str, thumb: &Thumb) -> u64 {
     let mut h = FNV_OFFSET_64;
     let mut feed = |bytes: &[u8]| {
@@ -209,7 +211,7 @@ pub fn fingerprint(focus: &str, thumb: &Thumb) -> u64 {
     feed(focus.as_bytes());
     feed(&thumb.w.to_le_bytes());
     feed(&thumb.h.to_le_bytes());
-    let skip_rows = ((thumb.h as usize) * 3).div_ceil(100).min((thumb.h as usize).saturating_sub(1));
+    let skip_rows = ((thumb.h as usize) * 5).div_ceil(100).min((thumb.h as usize).saturating_sub(1));
     let w = thumb.w as usize;
     for y in skip_rows..thumb.h as usize {
         let start = y * w;
@@ -335,13 +337,26 @@ mod tests {
     fn fingerprint_ignores_the_top_status_bar_strip() {
         let base = thumb(10, 100, vec![100; 1000]);
         let mut status_bar = base.clone();
-        // The top 3% is three rows (y = 0, 1, 2); a ticking KB/s indicator
+        // The top 5% is five rows (y = 0..4); a ticking KB/s indicator
         // there must not invalidate the cached tree.
         status_bar.px[0] = 255;
-        status_bar.px[29] = 0;
+        status_bar.px[49] = 0;
         assert_eq!(fingerprint("app/.Main", &base), fingerprint("app/.Main", &status_bar));
         let mut body = base.clone();
-        body.px[30] = 255; // first row below the strip
+        body.px[50] = 255; // first row below the strip
+        assert_ne!(fingerprint("app/.Main", &base), fingerprint("app/.Main", &body));
+    }
+
+    #[test]
+    fn fingerprint_status_strip_covers_a_1600px_screen_status_bar() {
+        // A 1600-px-tall screen has a 200-row 1/8-scale thumbnail: 5% is ten
+        // rows (80 px), enough for the oppo and tab status bars.
+        let base = thumb(1, 200, vec![100; 200]);
+        let mut status_bar = base.clone();
+        status_bar.px[9] = 255;
+        assert_eq!(fingerprint("app/.Main", &base), fingerprint("app/.Main", &status_bar));
+        let mut body = base.clone();
+        body.px[10] = 255;
         assert_ne!(fingerprint("app/.Main", &base), fingerprint("app/.Main", &body));
     }
 

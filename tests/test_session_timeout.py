@@ -73,3 +73,18 @@ def test_fresh_wait_scales_with_the_frame_interval_and_keeps_its_message():
             await session.close()
 
     asyncio.run(run())
+
+
+def test_fresh_timeout_is_capped_for_frames_from_different_focus_windows():
+    from freefall.types import Frame
+
+    async def run():
+        session = Session(Config(max_seconds=10))
+        try:
+            session.ring.push(Frame(b"", 1, 1, 10.0))
+            session.ring.push(Frame(b"", 1, 1, 610.0))  # 600 s apart
+            assert abs(session.fresh_timeout() - 30.0) < 1e-9
+        finally:
+            await session.close()
+
+    asyncio.run(run())

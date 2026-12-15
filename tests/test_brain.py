@@ -315,3 +315,58 @@ def test_app_not_found_is_fed_back_and_the_model_can_retry():
     assert result.status == "done", result
     assert sink.opened == ["Ayarlar", "Settings"]
     assert 'open "Ayarlar" failed: app_not_found' in provider.calls[1]["messages"][1].content
+
+
+def test_failed_open_drops_the_rest_of_the_turn_before_a_click_can_run():
+    from types import SimpleNamespace
+
+    from freefall.act.executor import ExecResult, Executor
+    from freefall.server.dispatch import SessionBrain
+
+    class Sink(Executor):
+        def __init__(self):
+            super().__init__(DryRunBackend(), clock, ks)
+            self.lines = []
+            self.s = SimpleNamespace(
+                local=True, held=self.held, state={}, serial=0, cmd_id="", emit=self._emit
+            )
+
+        async def _emit(self, *args, **kwargs):
+            return None
+
+        async def execute(self, cmd, frame):
+            self.lines.append(cmd.raw)
+            if cmd.verb == "open":
+                return ExecResult(cmd, error="app_not_found")
+            return ExecResult(cmd, posted_t=clock.now())
+
+    clock = SessionClock()
+    ring = FrameRing()
+    ring.push(Frame(b"\xff\xd8jpeg", 706, 1568, clock.now()))
+    provider = FakeProvider(
+        script=['open "Ayarlar"\nclick 300 700\ndone "late"\n', 'done "ok"\n'], chunk=5
+    )
+    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    ks = KillSwitch()
+    sink = Sink()
+    brain = SessionBrain(
+        provider=provider,
+        decider=decider,
+        ring=ring,
+        executor=sink,
+        gate=SafetyGate(decider),
+        clock=clock,
+        killswitch=ks,
+        config=BrainConfig(max_turns=3, dry_run=True, client_os="android"),
+        printer=lambda m: None,
+    )
+    result = asyncio.run(brain.run("open settings and tap"))
+    assert result.status == "done", result
+    # The click planned for Settings never ran on the old screen, and the
+    # failed turn's `done` did not end the task; the next turn retried.
+    assert sink.lines == ['open "Ayarlar"', 'done "ok"']
+    assert not ks.stopped and not brain.interrupted.is_set()
+    ctx2 = provider.calls[1]["messages"][1].content
+    assert 'open "Ayarlar" failed: app_not_found' in ctx2
+    assert "click 300 700 (skipped: an earlier line failed)" in ctx2
+    assert 'done "late" (skipped: an earlier line failed)' in ctx2

@@ -184,7 +184,7 @@ class SessionBrain(Brain):
         return name if isinstance(name, str) else None
 
     async def _dispatch(self, cmd, timing, frame, assessment=None):
-        if cmd.verb == "point" or self.refuses(cmd):
+        if cmd.verb == "point" or self.refuses(cmd) or self._dropped_turn:
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
             # Guide mode refuses acting lines before they get a command id.
@@ -208,7 +208,10 @@ class SessionBrain(Brain):
             # A missing/ambiguous app name is model-recoverable: the failed
             # line is already in the next turn's feedback, so let the model
             # retry with another name instead of stopping the whole task.
+            # Drop the rest of this turn (including any `done`) so later taps
+            # cannot land on the old screen; no interrupt or killswitch.
             if error == "app_not_found" or str(error).startswith("ambiguous_app:"):
+                self._dropped_turn = True
                 return
             self.interrupt("command rejected")
             # Refused by the client before anything ran, and the next frame

@@ -83,7 +83,7 @@ def test_android_prompt_uses_the_grid_note_only_when_the_provider_writes_on_the_
     assert "never rescale" not in grid
 
 
-def test_portrait_android_line_on_the_grid_is_rescaled_instead_of_rejected():
+def _run_portrait(script, **cfg):
     import asyncio
 
     from freefall.act.executor import Executor
@@ -100,7 +100,7 @@ def test_portrait_android_line_on_the_grid_is_rescaled_instead_of_rejected():
     clock = SessionClock()
     ring = FrameRing()
     ring.push(Frame(b"\xff\xd8jpeg", 706, 1568, clock.now()))
-    provider = FakeProvider(script=["click 832 605\n", 'done "ok"\n'], chunk=5)
+    provider = FakeProvider(script=script, chunk=5)
     decider = FakeDecider({"risk": 0, "step_done": 0.9})
     ks = KillSwitch()
     brain = Brain(
@@ -111,9 +111,34 @@ def test_portrait_android_line_on_the_grid_is_rescaled_instead_of_rejected():
         gate=SafetyGate(decider),
         clock=clock,
         killswitch=ks,
-        config=BrainConfig(max_turns=2, client_os="android"),
+        config=BrainConfig(**{"max_turns": 2, "client_os": "android", **cfg}),
         printer=lambda m: None,
     )
-    result = asyncio.run(brain.run("tap the key"))
+    return brain, provider, asyncio.run(brain.run("tap the key"))
+
+
+def test_portrait_android_line_on_the_grid_is_rescaled_instead_of_rejected():
+    _, _, result = _run_portrait(["click 832 605\n", 'done "ok"\n'])
     assert result.status == "done"
     assert result.timings[0].command == "click 587 948 left"
+
+
+def test_after_one_grid_line_the_rest_of_the_turn_stays_on_the_grid():
+    # 586 608 fits the 706x1568 pixel frame, but it is the same 0-1000 grid
+    # coordinate space as 832 605 (x=832 is outside the frame). Once the turn
+    # is known to be on the grid, the later in-range line is rescaled too.
+    _, _, result = _run_portrait(["click 832 605\nclick 586 608\n", 'done "ok"\n'])
+    assert result.status == "done"
+    assert [t.command for t in result.timings[:2]] == [
+        "click 587 948 left",
+        "click 413 953 left",
+    ]
+
+
+def test_grid_rescue_is_only_for_android_clients():
+    _, provider, result = _run_portrait(["click 832 605\n", 'done "ok"\n'], client_os="linux")
+    assert result.status == "done"
+    assert [t.command for t in result.timings] == ['done "ok"']
+    assert "rejected 'click 832 605': point 832,605 outside screenshot" in (
+        provider.calls[1]["messages"][1].content
+    )

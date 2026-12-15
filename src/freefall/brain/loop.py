@@ -20,8 +20,8 @@ from ..act.executor import ExecResult
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from ..commands import (
-    GRID, GUIDE_VERBS, MAX_LABEL_CHARS, MUTATING, NORM1000, PIXELS, Command, LineParser, Rejected, coordinate_space,
-    element_name, grid_to_frame, parse_line, quote,
+    COORD_VERBS, GRID, GUIDE_VERBS, MAX_LABEL_CHARS, MUTATING, NORM1000, PIXELS, Command, LineParser, Rejected,
+    coordinate_space, element_name, grid_to_frame, parse_line, quote,
 )
 from ..decide import base as dq
 from ..decide.base import Decider
@@ -195,6 +195,7 @@ class Brain:
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
+        self._dropped_turn = False  # a failed open drops the rest of the turn (no taps on the old screen)
         self._opened: str | None = None  # name of the last `open "..."` that ran
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
 
@@ -314,6 +315,14 @@ class Brain:
         self._log("guide_refused", line=cmd.raw)
         self._finish_timing(timing)
 
+    def _skip_dropped(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> None:
+        if assessment is not None:
+            assessment.cancel()
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "deny"
+        self.confirmed.append(f"{cmd.as_written} (skipped: an earlier line failed)")
+        self._finish_timing(timing)
+
     def _snap(self, cmd: Command) -> Command:
         """`point X Y` on an element of this turn's table becomes `point #N`:
         the client then flies to the element's exact frame (re-read when it
@@ -334,6 +343,9 @@ class Brain:
                        source=cmd.as_written)
 
     async def _dispatch(self, cmd: Command, timing: ActionTiming, frame: Frame, assessment: asyncio.Task | None = None) -> None:
+        if self._dropped_turn:
+            self._skip_dropped(cmd, timing, assessment)
+            return
         if self.killswitch.stopped or self.interrupted.is_set():
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
             if assessment is not None:
@@ -600,9 +612,16 @@ class Brain:
         timing_obj = None
 
         done_queued = False
+        grid_turn = False
+        android_grid = (
+            self.cfg.client_os == "android"
+            and self.space == PIXELS
+            and frame.width < GRID
+            and frame.height > frame.width * 1.5
+        )
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued
+            nonlocal n_cmds, done_queued, grid_turn
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -611,19 +630,31 @@ class Brain:
                     self.print(f"ignored after done: {p.raw}")
                     self._log("after_done", turn=turn, raw=p.raw)
                     continue
-                if (
-                    isinstance(p, Rejected)
-                    and self.space == PIXELS
-                    and frame.width < GRID
-                    and frame.height > frame.width * 1.5
-                    and "outside screenshot" in p.reason
-                ):
-                    # A model that ignored the pixel prompt on a tall portrait
-                    # frame may write 0-1000 coordinates. If the line fits the
-                    # grid, rescale it instead of dropping it.
+                if android_grid and grid_turn and isinstance(p, Command) and p.verb in COORD_VERBS:
+                    # Once this turn wrote a 0-1000 grid line, its later
+                    # in-range coordinate lines are grid lines too: never mix
+                    # the two coordinate spaces within one turn.
                     alt = parse_line(p.raw, width=GRID + 1, height=GRID + 1, index=p.index,
                                      elements=table if table else None)
                     if isinstance(alt, Command):
+                        p = grid_to_frame(alt, frame.width, frame.height)
+                        self.print(f"rescaled grid line: {alt.source or alt.raw!r} -> {p.raw!r}")
+                    else:
+                        reason = alt.reason if isinstance(alt, Rejected) else "not a grid line"
+                        p = Rejected(raw=p.raw, reason=reason, index=p.index)
+                elif (
+                    android_grid
+                    and isinstance(p, Rejected)
+                    and "outside screenshot" in p.reason
+                ):
+                    # A model that ignored the pixel prompt on a tall portrait
+                    # Android frame may write 0-1000 coordinates. If the line
+                    # fits the grid, rescale it and treat the rest of this turn
+                    # as grid coordinates instead of dropping it.
+                    alt = parse_line(p.raw, width=GRID + 1, height=GRID + 1, index=p.index,
+                                     elements=table if table else None)
+                    if isinstance(alt, Command):
+                        grid_turn = True
                         p = grid_to_frame(alt, frame.width, frame.height)
                         self.print(f"rescaled grid line: {alt.source or alt.raw!r} -> {p.raw!r}")
                 if isinstance(p, Rejected):
@@ -879,7 +910,7 @@ class Brain:
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
-            self._inspected = self._showed = self._refused_turn = False
+            self._inspected = self._showed = self._refused_turn = self._dropped_turn = False
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
