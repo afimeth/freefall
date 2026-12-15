@@ -206,7 +206,11 @@ class SessionBrain(Brain):
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
             self.interrupt("command rejected")
-            if error == "stale_target":
+            # Refused by the client before anything ran, and the next frame
+            # tells the planner what to do: replan instead of stopping.
+            # off_target_window: drive input while another window covers
+            # the target (the planner should `open` the target first).
+            if error == "stale_target" or str(error).startswith("off_target_window"):
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             else:

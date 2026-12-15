@@ -314,6 +314,24 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
     asyncio.run(run())
 
 
+def test_target_not_in_front_replans_instead_of_stopping(monkeypatch):
+    planner = FakeProvider(script=["click 10 10\n", 'open "FixtureApp"\n', 'done "front"'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+    err = 'off_target_window: the target app is not the active window; write open "App" to bring it forward'
+
+    async def run():
+        async with client(decider="fake") as (ws, s):
+            await send(ws, "input.text.append", text="add the item")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ws.send(frame(18, "red"))
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error=err)])
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == 'open "FixtureApp"'
+            assert "off_target_window" in planner.calls[1]["messages"][1].content
+
+    asyncio.run(run())
+
+
 def test_local_executor_refuses_element_commands():
     from freefall.act.executor import Executor
     from freefall.act.quartz import DryRunBackend
