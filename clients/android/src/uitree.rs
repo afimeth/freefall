@@ -21,8 +21,9 @@ use crate::device::{CachedTree, Device, UiNode, fingerprint};
 /// Timeout of a single `uiautomator dump` command.
 pub const DUMP_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How long `Accessibility::tree` waits for the background worker.
-pub const TREE_WAIT: Duration = Duration::from_millis(1_500);
+/// How long `Accessibility::tree` waits for a fresh tree. A cold dump on a
+/// slow phone takes 2-3 s, and the wait scales with the measured dump time.
+pub const TREE_WAIT: Duration = Duration::from_secs(4);
 
 /// How long a screen fingerprint must stay unchanged before the worker starts
 /// a dump (one capture interval).
@@ -155,11 +156,7 @@ fn dump_lock(serial: &str) -> Arc<Mutex<()>> {
     lock
 }
 
-/// Dump the current UI hierarchy synchronously. Serialised per device, with a
-/// 20 s timeout per attempt and one retry when uiautomator cannot reach idle.
-pub fn dump_tree(dev: &Device) -> Result<Vec<UiNode>, String> {
-    let lock = dump_lock(dev.adb.serial());
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+fn dump_tree_locked(dev: &Device) -> Result<Vec<UiNode>, String> {
     let mut retried = false;
     loop {
         match dev.adb.exec_out(DUMP_COMMAND, DUMP_TIMEOUT) {
@@ -188,6 +185,14 @@ pub fn dump_tree(dev: &Device) -> Result<Vec<UiNode>, String> {
     }
 }
 
+/// Dump the current UI hierarchy synchronously. Serialised per device, with a
+/// 20 s timeout per attempt and one retry when uiautomator cannot reach idle.
+pub fn dump_tree(dev: &Device) -> Result<Vec<UiNode>, String> {
+    let lock = dump_lock(dev.adb.serial());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    dump_tree_locked(dev)
+}
+
 /// The current screen fingerprint and focus, if a capture has recorded both.
 pub fn current_fingerprint(dev: &Device) -> Option<(u64, String)> {
     let shared = dev.shared();
@@ -198,11 +203,28 @@ pub fn current_fingerprint(dev: &Device) -> Option<(u64, String)> {
 
 /// Dump now and store the tree only if the screen did not change during the
 /// dump. This is what keeps a cached tree tied to the screen it came from.
+/// Re-checks the cache under the dump lock so an on-demand refresh and the
+/// background worker do not dump the same settled screen twice.
 pub fn refresh_tree(dev: &Device) -> Result<CachedTree, String> {
     let Some((fp, focus)) = current_fingerprint(dev) else {
         return Err("no screen state for a UI-tree dump".into());
     };
-    let roots = dump_tree(dev)?;
+    let lock = dump_lock(dev.adb.serial());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let shared = dev.shared();
+        if let Some(tree) = &shared.tree {
+            if tree.fingerprint == fp && tree.focus == focus {
+                return Ok(tree.clone());
+            }
+        }
+    }
+    if current_fingerprint(dev).map(|(now, _)| now) != Some(fp) {
+        return Err("screen changed during UI-tree dump".into());
+    }
+    let started = Instant::now();
+    let roots = dump_tree_locked(dev)?;
+    dev.shared().last_dump = Some(started.elapsed());
     let mut shared = dev.shared();
     let current = shared
         .focus
@@ -221,6 +243,46 @@ pub fn refresh_tree(dev: &Device) -> Result<CachedTree, String> {
             Ok(tree)
         }
         _ => Err("screen changed during UI-tree dump".into()),
+    }
+}
+
+/// Start an immediate tree refresh for the current screen fingerprint when
+/// nobody is already refreshing it. `Accessibility::tree` calls this on a
+/// cache miss, skipping the worker's stability wait because a turn is waiting.
+pub fn request_refresh(dev: &Arc<Device>) -> bool {
+    let Some((fp, focus)) = current_fingerprint(dev) else {
+        return false;
+    };
+    {
+        let mut shared = dev.shared();
+        if let Some(tree) = &shared.tree {
+            if tree.fingerprint == fp && tree.focus == focus {
+                return false;
+            }
+        }
+        if shared.refreshing == Some(fp) {
+            return true;
+        }
+        shared.refreshing = Some(fp);
+    }
+    let d = Arc::clone(dev);
+    let name = format!("uitree-ondemand-{}", dev.name);
+    match thread::Builder::new().name(name.clone()).spawn(move || {
+        let _ = refresh_tree(&d);
+        let mut shared = d.shared();
+        if shared.refreshing == Some(fp) {
+            shared.refreshing = None;
+        }
+    }) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("uitree {name}: on-demand spawn failed: {e}");
+            let mut shared = dev.shared();
+            if shared.refreshing == Some(fp) {
+                shared.refreshing = None;
+            }
+            false
+        }
     }
 }
 

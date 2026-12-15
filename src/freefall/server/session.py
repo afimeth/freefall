@@ -550,16 +550,22 @@ class Session:
 
     def fresh_timeout(self) -> float:
         """Seconds to wait for a frame newer than fresh_after. The base is
-        5 s, scaled to 2.5x the session's observed frame interval so a slow
-        Android capture (about 5 s per tab frame) is not cut off, and capped
-        at 30 s: the newest two frames in the ring may come from different
-        focus windows minutes or hours apart."""
+        5 s, scaled to 2.5x the median of the last few frame intervals so a
+        slow Android capture (about 5 s per tab frame) is not cut off, and
+        capped at 30 s: frames may come from different focus windows minutes
+        or hours apart."""
         base = float(getattr(self.cfg, "fresh_frame_timeout_s", FRESH_FRAME_BASE_S))
-        frames = self.ring.latest(2)
-        if len(frames) == 2:
-            interval = frames[1].t - frames[0].t
-            if interval > 0 and math.isfinite(interval):
-                base = max(base, interval * FRESH_FRAME_SCALE)
+        frames = self.ring.latest(5)
+        intervals = [b.t - a.t for a, b in zip(frames, frames[1:])]
+        intervals = [d for d in intervals if d > 0 and math.isfinite(d)]
+        if intervals:
+            intervals.sort()
+            mid = len(intervals) // 2
+            if len(intervals) % 2:
+                interval = intervals[mid]
+            else:
+                interval = (intervals[mid - 1] + intervals[mid]) / 2
+            base = max(base, interval * FRESH_FRAME_SCALE)
         return min(base, FRESH_FRAME_MAX_S)
 
     async def fresh(self):

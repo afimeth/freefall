@@ -81,6 +81,10 @@ pub struct Shared {
     pub focus: Option<String>,
     /// The last UI tree, valid only for its fingerprint.
     pub tree: Option<CachedTree>,
+    /// Fingerprint of an in-flight on-demand UI-tree refresh.
+    pub refreshing: Option<u64>,
+    /// Duration of the most recent uiautomator dump, for scaling tree waits.
+    pub last_dump: Option<std::time::Duration>,
     /// When adb was first seen offline; `gone_after_s` counts from here.
     pub offline_since: Option<std::time::Instant>,
     /// The boot id read most recently; `BootProbe` matches it against the

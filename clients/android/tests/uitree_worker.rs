@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use freefall_android::device::fingerprint;
 use freefall_android::uitree::{current_fingerprint, refresh_tree, spawn_worker};
-use uitree_helpers::{FakeRunner, device, fixture_bytes, set_screen};
+use uitree_helpers::{FakeRunner, device, device_with_runner, fixture_bytes, set_screen};
 
 fn wait_until(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + deadline;
@@ -159,6 +159,25 @@ fn refresh_tree_stores_matching_tree() {
     let shared = dev.shared();
     assert!(shared.tree.is_some());
     drop(shared);
+}
+
+#[test]
+fn concurrent_refresh_tree_calls_dump_once() {
+    let runner = FakeRunner::new(|_, _| {
+        thread::sleep(Duration::from_millis(150));
+        Ok(fixture_bytes("settings.xml"))
+    });
+    // A separate serial keeps its dump lock from blocking other tests.
+    let dev = device_with_runner(runner.clone(), "concurrent-refresh:5555");
+    set_screen(&dev, "com.example.settings/SettingsActivity", 10);
+    let d1 = dev.clone();
+    let h1 = thread::spawn(move || refresh_tree(&d1));
+    thread::sleep(Duration::from_millis(30));
+    let d2 = dev.clone();
+    let h2 = thread::spawn(move || refresh_tree(&d2));
+    assert!(h1.join().unwrap().is_ok());
+    assert!(h2.join().unwrap().is_ok());
+    assert_eq!(runner.call_count(), 1);
 }
 
 #[test]

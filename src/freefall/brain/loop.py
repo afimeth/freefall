@@ -21,7 +21,7 @@ from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from ..commands import (
     COORD_VERBS, GRID, GUIDE_VERBS, MAX_LABEL_CHARS, MUTATING, NORM1000, PIXELS, Command, LineParser, Rejected,
-    coordinate_space, element_name, grid_to_frame, parse_line, quote,
+    coordinate_space, element_name, parse_line, quote,
 )
 from ..decide import base as dq
 from ..decide.base import Decider
@@ -34,6 +34,10 @@ from ..types import Frame
 from .prompt import build_context, system_prompt
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
+
+# A new Android screen may need a uiautomator dump (about 2-3 s) for its
+# element table; wait long enough for the client's on-demand refresh.
+ANDROID_TABLE_WAIT_S = 5.0
 
 
 @dataclass
@@ -535,7 +539,15 @@ class Brain:
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
-        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        if self.elements:
+            if self.cfg.client_os == "android":
+                self.table = await self.elements.wait_for(
+                    frame.seq, frame.width, frame.height, timeout=ANDROID_TABLE_WAIT_S
+                )
+            else:
+                self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
+        else:
+            self.table = None
         table = self.table
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
@@ -612,16 +624,20 @@ class Brain:
         timing_obj = None
 
         done_queued = False
-        grid_turn = False
+        coords_refused = False
         android_grid = (
             self.cfg.client_os == "android"
             and self.space == PIXELS
             and frame.width < GRID
             and frame.height > frame.width * 1.5
         )
+        pixel_note = (
+            f"coordinates are frame pixels, the screenshot is "
+            f"{frame.width}x{frame.height}; prefer press #N"
+        )
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued, grid_turn
+            nonlocal n_cmds, done_queued, coords_refused
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -630,33 +646,17 @@ class Brain:
                     self.print(f"ignored after done: {p.raw}")
                     self._log("after_done", turn=turn, raw=p.raw)
                     continue
-                if android_grid and grid_turn and isinstance(p, Command) and p.verb in COORD_VERBS:
-                    # Once this turn wrote a 0-1000 grid line, its later
-                    # in-range coordinate lines are grid lines too: never mix
-                    # the two coordinate spaces within one turn.
-                    alt = parse_line(p.raw, width=GRID + 1, height=GRID + 1, index=p.index,
-                                     elements=table if table else None)
-                    if isinstance(alt, Command):
-                        p = grid_to_frame(alt, frame.width, frame.height)
-                        self.print(f"rescaled grid line: {alt.source or alt.raw!r} -> {p.raw!r}")
-                    else:
-                        reason = alt.reason if isinstance(alt, Rejected) else "not a grid line"
-                        p = Rejected(raw=p.raw, reason=reason, index=p.index)
-                elif (
-                    android_grid
-                    and isinstance(p, Rejected)
-                    and "outside screenshot" in p.reason
-                ):
-                    # A model that ignored the pixel prompt on a tall portrait
-                    # Android frame may write 0-1000 coordinates. If the line
-                    # fits the grid, rescale it and treat the rest of this turn
-                    # as grid coordinates instead of dropping it.
-                    alt = parse_line(p.raw, width=GRID + 1, height=GRID + 1, index=p.index,
-                                     elements=table if table else None)
-                    if isinstance(alt, Command):
-                        grid_turn = True
-                        p = grid_to_frame(alt, frame.width, frame.height)
-                        self.print(f"rescaled grid line: {alt.source or alt.raw!r} -> {p.raw!r}")
+                if android_grid and isinstance(p, Rejected) and "outside screenshot" in p.reason:
+                    # A tall portrait Android screenshot can be narrower than
+                    # the 0-1000 grid; an out-of-range coordinate line is not
+                    # rescaled onto a phone the model never aimed at. Reject
+                    # it and every later coordinate line in this turn so the
+                    # two coordinate spaces are never mixed.
+                    coords_refused = True
+                    p = Rejected(raw=p.raw, reason=f"{p.reason}; {pixel_note}", index=p.index)
+                elif android_grid and coords_refused and isinstance(p, Command) and p.verb in COORD_VERBS:
+                    p = Rejected(raw=p.raw, reason=f"earlier line was outside the screenshot; {pixel_note}",
+                                 index=p.index)
                 if isinstance(p, Rejected):
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")

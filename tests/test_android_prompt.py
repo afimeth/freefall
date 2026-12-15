@@ -83,7 +83,7 @@ def test_android_prompt_uses_the_grid_note_only_when_the_provider_writes_on_the_
     assert "never rescale" not in grid
 
 
-def _run_portrait(script, **cfg):
+def _run_portrait(script, elements=None, **cfg):
     import asyncio
 
     from freefall.act.executor import Executor
@@ -113,26 +113,66 @@ def _run_portrait(script, **cfg):
         killswitch=ks,
         config=BrainConfig(**{"max_turns": 2, "client_os": "android", **cfg}),
         printer=lambda m: None,
+        elements=elements,
     )
     return brain, provider, asyncio.run(brain.run("tap the key"))
 
 
-def test_portrait_android_line_on_the_grid_is_rescaled_instead_of_rejected():
-    _, _, result = _run_portrait(["click 832 605\n", 'done "ok"\n'])
+def test_portrait_android_out_of_range_coordinate_is_rejected_with_feedback():
+    _, provider, result = _run_portrait(["click 832 605\n", 'done "ok"\n'])
     assert result.status == "done"
-    assert result.timings[0].command == "click 587 948 left"
+    assert [t.command for t in result.timings] == ['done "ok"']
+    feedback = provider.calls[1]["messages"][1].content
+    assert "rejected 'click 832 605'" in feedback
+    assert "coordinates are frame pixels, the screenshot is 706x1568; prefer press #N" in feedback
 
 
-def test_after_one_grid_line_the_rest_of_the_turn_stays_on_the_grid():
-    # 586 608 fits the 706x1568 pixel frame, but it is the same 0-1000 grid
-    # coordinate space as 832 605 (x=832 is outside the frame). Once the turn
-    # is known to be on the grid, the later in-range line is rescaled too.
-    _, _, result = _run_portrait(["click 832 605\nclick 586 608\n", 'done "ok"\n'])
+def test_after_an_out_of_range_line_later_coordinate_lines_are_rejected_too():
+    # The live failure: 588 606 is in-range and was dispatched as pixels,
+    # then 828 606 (outside the 706-px width) must not be rescaled onto the
+    # grid, and no later coordinate line in the turn may be dispatched.
+    _, provider, result = _run_portrait([
+        "click 588 606\nclick 828 606\nclick 300 300\n",
+        'done "ok"\n',
+    ])
     assert result.status == "done"
-    assert [t.command for t in result.timings[:2]] == [
-        "click 587 948 left",
-        "click 413 953 left",
-    ]
+    assert [t.command for t in result.timings] == ["click 588 606", 'done "ok"']
+    feedback = provider.calls[1]["messages"][1].content
+    assert "rejected 'click 828 606'" in feedback
+    assert "coordinates are frame pixels, the screenshot is 706x1568; prefer press #N" in feedback
+    assert "rejected 'click 300 300'" in feedback
+    assert "earlier line was outside the screenshot" in feedback
+
+
+def test_android_turn_waits_for_a_late_element_table():
+    import asyncio
+
+    from freefall.brain.loop import ANDROID_TABLE_WAIT_S
+    from freefall.elements import parse_table
+
+    t = parse_table(dict(
+        table="t1", frame_seq=1, frame=[706, 1568],
+        elements=[dict(n=1, role="AXButton", title="One", x=10, y=10, w=40, h=40)],
+    ))
+
+    class SlowElements:
+        def __init__(self):
+            self.timeouts = []
+
+        async def wait_for(self, seq, width, height, timeout=0.3):
+            self.timeouts.append(timeout)
+            await asyncio.sleep(0.35)  # longer than the old 0.3 s wait
+            return t
+
+        def for_frame(self, width, height):
+            return t
+
+    elements = SlowElements()
+    _, provider, result = _run_portrait(["press #1\n", 'done "ok"\n'], elements=elements)
+    assert result.status == "done"
+    assert elements.timeouts == [ANDROID_TABLE_WAIT_S, ANDROID_TABLE_WAIT_S]
+    assert result.timings[0].command == "press #1"
+    assert '#1 button "One"' in provider.calls[0]["messages"][1].content
 
 
 def test_grid_rescue_is_only_for_android_clients():

@@ -25,24 +25,41 @@ const INSERT_FOCUS_WAIT: Duration = Duration::from_millis(150);
 pub struct AndroidAx {
     dev: Arc<Device>,
     wait: Duration,
+    scale_wait: bool,
 }
 
 impl AndroidAx {
-    /// New backend using the design's 1.5 s wait for a matching cached tree.
+    /// New backend using the design wait for a matching cached tree, scaled to
+    /// the measured uiautomator dump time on this device.
     pub fn new(dev: Arc<Device>) -> Self {
         AndroidAx {
             dev,
             wait: uitree::TREE_WAIT,
+            scale_wait: true,
         }
     }
 
     /// New backend with an explicit tree wait (tests use a short one).
     pub fn with_wait(dev: Arc<Device>, wait: Duration) -> Self {
-        AndroidAx { dev, wait }
+        AndroidAx {
+            dev,
+            wait,
+            scale_wait: false,
+        }
     }
 
     pub fn device(&self) -> &Arc<Device> {
         &self.dev
+    }
+
+    fn tree_wait(&self) -> Duration {
+        if !self.scale_wait {
+            return self.wait;
+        }
+        match self.dev.shared().last_dump {
+            Some(measured) => self.wait.max(measured + measured / 2 + Duration::from_millis(500)),
+            None => self.wait,
+        }
     }
 }
 
@@ -340,7 +357,8 @@ impl Accessibility for AndroidAx {
         if target != self.dev.binding {
             return Ok(Vec::new());
         }
-        let deadline = Instant::now() + self.wait;
+        let deadline = Instant::now() + self.tree_wait();
+        let mut requested: Option<u64> = None;
         loop {
             let current = uitree::current_fingerprint(&self.dev);
             if let Some((fp, focus)) = current {
@@ -352,6 +370,9 @@ impl Accessibility for AndroidAx {
                 };
                 if let Some(roots) = found {
                     return Ok(map_roots(&roots, target, &focus, region, frame));
+                }
+                if requested != Some(fp) && uitree::request_refresh(&self.dev) {
+                    requested = Some(fp);
                 }
             }
             if Instant::now() >= deadline {

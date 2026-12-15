@@ -12,7 +12,7 @@ use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::AxNode;
 use freefall_client_core::protocol::AxElement;
 use uitree_helpers::{
-    FakeRunner, current_fp, device, fixture, fixture_bytes, set_frame_map, set_screen,
+    FakeRunner, current_fp, device, device_with_runner, fixture, fixture_bytes, set_frame_map, set_screen,
 };
 
 fn flatten(nodes: &[AxNode]) -> Vec<AxNode> {
@@ -149,6 +149,28 @@ fn tree_waits_for_the_background_worker_to_fill_the_cache() {
     assert!(!tree.is_empty());
     assert_eq!(runner.call_count(), 1);
     drop(worker);
+}
+
+#[test]
+fn tree_refreshes_on_demand_within_wait_for_a_slow_dump() {
+    let runner = FakeRunner::new(|_, _| {
+        std::thread::sleep(Duration::from_millis(2500));
+        Ok(fixture_bytes("settings.xml"))
+    });
+    // A separate serial keeps its dump lock from blocking other tests.
+    let dev = device_with_runner(runner.clone(), "slow-dump:5555");
+    set_screen(&dev, "com.example.settings/SettingsActivity", 10);
+    set_frame_map(&dev, (1080, 1920), (540, 960));
+    let mut ax = AndroidAx::new(dev.clone());
+    let started = Instant::now();
+    let tree = ax
+        .tree(dev.binding, [0.0, 0.0, 1080.0, 1920.0], [540, 960])
+        .unwrap();
+    let waited = started.elapsed();
+    assert!(!tree.is_empty());
+    assert!(waited >= Duration::from_millis(2400), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(4), "waited {waited:?}");
+    assert_eq!(runner.call_count(), 1);
 }
 
 #[test]

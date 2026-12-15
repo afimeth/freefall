@@ -88,3 +88,20 @@ def test_fresh_timeout_is_capped_for_frames_from_different_focus_windows():
             await session.close()
 
     asyncio.run(run())
+
+
+def test_fresh_timeout_uses_the_median_of_recent_frame_intervals():
+    from freefall.types import Frame
+
+    async def run():
+        session = Session(Config(max_seconds=10))
+        try:
+            # A fast first pair (a refusal-path fresh grab) followed by the
+            # real cadence: the median is 5 s, not 0.2 s.
+            for t in (10.0, 10.2, 15.2, 20.2):
+                session.ring.push(Frame(b"", 1, 1, t))
+            assert abs(session.fresh_timeout() - 12.5) < 1e-9
+        finally:
+            await session.close()
+
+    asyncio.run(run())
