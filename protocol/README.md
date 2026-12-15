@@ -14,7 +14,10 @@ validates against the schema; binary frames carry media with a 13-byte header
   `x-direction` (`client-to-brain` or `brain-to-client`), `x-swift` (the
   Swift type) and `examples`.
 - `x-media`, `x-modes` (`dry-run` is the default), `x-capabilities`,
-  `x-client-errors` and `x-observed-via`: the enumerations clients share.
+  `x-client-errors`, `x-fleet-errors` and `x-observed-via`: the enumerations
+  clients share.
+- `x-endpoint`: the default loopback URL, and for fleet mode the example URL
+  and the two upgrade headers.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests.
@@ -36,6 +39,28 @@ on one side and not here fails the tests.
 3. `make test-protocol`. A new optional field keeps v1; removing or renaming a
    field, or changing what a field means, needs v2 at a new path.
 
+## Fleet mode (one brain, several machines)
+
+Additive to v1 (`docs/n4-fleet.md` is the how-to):
+
+- `session.create.fleet` `{v: 1, machine, screens: [{display, name}], requests?}`
+  together with capability `fleet`. Without both nothing changes.
+- Brain to client, only for sessions with capability `fleet`: `fleet.roster`
+  (all screens, after `session.created` and on every join or leave),
+  `fleet.ask` (which screen; always paired with a `say` of the same question),
+  `fleet.focus` (switch the capture display, start or stop frames) and
+  `fleet.routed` (where a request went). Client to brain: `fleet.choice`, a UI
+  answer to `fleet.ask`. These defs have no `x-swift`: the Swift client only
+  declares their names.
+- `say`, `computer.label.updated`, `task.updated` and `error` may carry
+  `machine` on copies relayed to the machine the request came from.
+- Error codes: `fleet_unknown_machine`, `fleet_busy`, `fleet_no_screen`,
+  `fleet_ask_timeout`, `fleet_target_left`.
+- The opt-in fleet listener checks `Authorization: Bearer <token>` and
+  `X-Freefall-Machine: <name>` on the upgrade (401 before any JSON). On the
+  loopback listener a client without a token may only claim the brain host's
+  own machine name.
+
 ## Rules every client keeps
 
 - Dry-run is the default mode: plan every event, post nothing.
@@ -47,4 +72,5 @@ on one side and not here fails the tests.
   brain (`client.state.frontmost_app` is the target's name or null).
 - Esc twice stops everything (`computer.input.nack` with scope `escape`).
 - A client without UI denies every `confirm.request`.
-- The brain listens on loopback only unless the user opts into a remote brain.
+- The brain listens on loopback only unless the user opts into the fleet
+  listener, which takes only token-authenticated clients on tailnet addresses.

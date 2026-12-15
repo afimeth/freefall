@@ -1,5 +1,8 @@
 """WebSocket sessions and an owner-only local control channel.
 
+Fleet mode (docs/n4-fleet.md) adds an opt-in, token-only listener for
+clients on other machines ([fleet].listen); see auth.py and fleet.py.
+
 POSIX uses a unix socket in ~/.freefall (0700). Windows has no asyncio unix
 server, so there the control channel is a loopback TCP port; its port and a
 random per-run token go to ~/.freefall/control-<port>.json, protected by the
@@ -14,12 +17,15 @@ import secrets
 import struct
 import sys
 import tempfile
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed
 
+from . import auth
 from .dispatch import DryRunOnly
+from .fleet import Fleet
 from .session import Session
 
 
@@ -41,9 +47,11 @@ def socket_path(port):
 
 
 class Hub:
-    def __init__(self, cfg):
+    def __init__(self, cfg, decider=None):
         self.cfg = cfg
         self.sessions = set()
+        self.fleet = Fleet(cfg, decider=decider)
+        self.auth = auth.Authenticator(cfg)
 
     async def websocket(self, ws):
         if ws.request.path != "/v1/session":
@@ -59,8 +67,22 @@ class Hub:
                 raise ValueError
             if first["type"] != "session.create":
                 raise ValueError
+            fleet = first["data"].get("fleet")
+            if fleet is not None:
+                machine = fleet.get("machine") if isinstance(fleet, dict) else None
+                why = auth.claim_allowed(getattr(ws, "freefall_grant", None), machine, self.cfg) if isinstance(
+                    machine, str) else "invalid fleet"
+                if why is not None:
+                    await ws.close(1008, why[:120])
+                    return
+            elif getattr(getattr(ws, "freefall_grant", None), "machine", None) is not None:
+                # A token was checked for a machine: that client must join as it.
+                await ws.close(1008, "an authenticated client must send fleet")
+                return
             await s.create(first["data"])
             self.sessions.add(s)
+            if s.fleet_machine:
+                await self.fleet.join(s, s.fleet_machine)
             async for msg in ws:
                 try:
                     await s.receive(msg)
@@ -88,6 +110,7 @@ class Hub:
             pass
         finally:
             self.sessions.discard(s)
+            await self.fleet.leave(s)
             await s.close()
 
     async def control(self, reader, writer, *, token=None):
@@ -97,10 +120,25 @@ class Hub:
                 presented = req.pop("token", None) if isinstance(req, dict) else None
                 if not isinstance(presented, str) or not hmac.compare_digest(presented, token):
                     raise ValueError("unauthorized")
-            if not self.sessions:
+            if not isinstance(req, dict):
+                raise ValueError("invalid request")
+            machine = req.pop("machine", None)
+            if req.get("op") == "fleet_list":
+                result = {"value": dict(machine=self.cfg.fleet.machine or None,
+                                        configured=sorted(set(self.cfg.fleet.tokens) | {self.cfg.fleet.machine} - {""}),
+                                        members=sorted(self.fleet.members), screens=self.fleet.roster())}
+            elif machine is not None:
+                # Fleet mode: control requests name the machine they are for.
+                target = self.fleet.members.get(machine) if isinstance(machine, str) else None
+                if target is None:
+                    raise ValueError("fleet_unknown_machine: no connected machine by that name")
+                if req.get("op") in ("observe", "run_task", "act"):
+                    await self.fleet.router.focus(target)
+                result = {"value": await target.call(**req)}
+            elif not self.sessions:
                 result = {"offline": True}
             elif len(self.sessions) > 1:
-                raise ValueError("connect only one app for MCP control")
+                raise ValueError("connect only one app for MCP control (or name the machine in fleet mode)")
             else:
                 result = {"value": await next(iter(self.sessions)).call(**req)}
         except ValueError as exc:
@@ -153,10 +191,23 @@ async def _start_windows_control(hub, path):
     return _WindowsControl(server, path)
 
 
-async def serve(host, port, cfg):
+def fleet_address(cfg, override=None):
+    """(host, port) of the fleet listener, None when it is off, or ValueError."""
+    value = override or cfg.fleet.listen
+    return auth.check_listen(value, cfg.fleet) if value else None
+
+
+async def serve(host, port, cfg, fleet_listen=None):
     hub = Hub(cfg)
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None]):
+    fleet_at = fleet_address(cfg, fleet_listen)
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(listen(hub.websocket, host, port, max_size=8 << 20, origins=[None],
+                                               process_request=hub.auth.loopback))
+        if fleet_at is not None:
+            # Token-only: every upgrade is checked in process_request before any JSON is read.
+            await stack.enter_async_context(listen(hub.websocket, fleet_at[0], fleet_at[1], max_size=8 << 20,
+                                                   origins=[None], process_request=hub.auth.fleet))
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:

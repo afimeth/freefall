@@ -194,3 +194,10 @@ def build_context(
         )
     lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
     return "\n".join(lines)
+
+
+def fleet_screen_line(machine: str, display: int, name: str, width: float, height: float) -> str:
+    """The one line a fleet member's planner gets about the fleet: which
+    screen it acts on. No other roster detail goes into the prompt."""
+    return (f"Screen: {machine}:{display} ({name}, {float(width):.0f}x{float(height):.0f}). "
+            "Other screens exist; act only on this one.")
