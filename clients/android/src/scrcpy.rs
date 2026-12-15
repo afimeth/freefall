@@ -591,7 +591,12 @@ pub fn list_apps(dev: &Device) -> Result<Vec<(String, String)>, String> {
 
 /// Stop the server for one device and forget its session state.
 pub fn stop(dev: &Device) {
-    let serial = dev.adb.serial().to_string();
+    stop_serial(dev.adb.serial());
+}
+
+/// Stop the server for one adb serial and forget its session state.
+pub fn stop_serial(serial: &str) {
+    let serial = serial.to_string();
     let slot = states().lock().unwrap_or_else(|e| e.into_inner()).remove(&serial);
     if let Some(slot) = slot {
         let server = {

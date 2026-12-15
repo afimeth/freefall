@@ -369,9 +369,15 @@ pub fn supervise(job: Job, stop: Arc<AtomicBool>, hooks: &Hooks) -> StopReason {
             .ok()
             .and_then(|s| parse_wm_size(&s))
             .unwrap_or((0, 0));
+        let mut cfg = job.cfg.clone();
+        cfg.max_edge = job.android.max_edge;
+        cfg.jpeg_quality = job.android.jpeg_quality;
+        cfg.gone_after_s = job.android.gone_after_s;
+        cfg.scrcpy_server = job.android.scrcpy_server.clone();
+        cfg.scrcpy_version = job.android.scrcpy_version.clone();
         let dev = Arc::new(Device {
             name: job.name.clone(),
-            cfg: job.cfg.clone(),
+            cfg,
             adb: adb.clone(),
             binding: stand_in_binding(&job.cfg.serial, &boot_id),
             shared: std::sync::Mutex::new(Shared {
@@ -439,12 +445,13 @@ mod tests {
     }
 
     fn online_fake() -> Arc<FakeAdb> {
-        Arc::new(
-            FakeAdb::new()
-                .on("get-state", "device\n")
+        {
+            let fake = FakeAdb::new();
+            fake.on("get-state", "device\n")
                 .on("cat /proc/sys/kernel/random/boot_id", "boot-1\n")
-                .on("wm size", "Physical size: 2560x1600\n"),
-        )
+                .on("wm size", "Physical size: 2560x1600\n");
+            Arc::new(fake)
+        }
     }
 
     #[test]
@@ -490,11 +497,9 @@ mod tests {
 
     #[test]
     fn wait_online_connects_and_returns_on_device() {
-        let fake = Arc::new(
-            FakeAdb::new()
-                .on("connect 100.68.242.35:5555", "connected to 100.68.242.35:5555\n")
-                .on("get-state", "device\n"),
-        );
+        let fake = Arc::new(FakeAdb::new());
+        fake.on("connect 100.68.242.35:5555", "connected to 100.68.242.35:5555\n")
+            .on("get-state", "device\n");
         let adb = Adb::with_runner("100.68.242.35:5555", fake.clone());
         let mut j = job();
         j.cfg.serial = "100.68.242.35:5555".into();
@@ -643,7 +648,8 @@ mod tests {
         j.cfg.serial = "serial".into();
         j.cfg.reconnect_hook = format!("echo ran >> {}", marker.display());
         let mut last_hook = None;
-        let offline = Arc::new(FakeAdb::new().on("get-state", "offline\n"));
+        let offline = Arc::new(FakeAdb::new());
+        offline.on("get-state", "offline\n");
         let adb = Adb::with_runner("serial", offline);
 
         // Each wait_online ends after one offline attempt; both are in the same

@@ -188,13 +188,24 @@ fn run_check(config: &Config, selected: &[(&str, &DeviceConfig)]) -> i32 {
 
 fn default_hooks(android: AndroidConfig) -> Hooks {
     let run_android = android.clone();
+    let serials = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<String, String>::new()));
+    let run_serials = serials.clone();
     let run = move |dev: &Arc<freefall_android::device::Device>, args: &runner::Args| {
+        run_serials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dev.name.clone(), dev.adb.serial().to_string());
         let setup = device_setup(dev, &run_android)?;
         freefall_client_core::fleet::run_fleet(CLIENT_NAME, args, setup)
     };
-    let shutdown = |name: &str| {
-        // TODO(package B): call scrcpy::stop(dev) for this device (close its
-        // control socket, kill the adb shell child, remove its adb forward).
+    let shutdown = move |name: &str| {
+        let serial = serials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+        if let Some(serial) = serial {
+            freefall_android::scrcpy::stop_serial(&serial);
+        }
         eprintln!("android: {name}: stopped");
     };
     Hooks::new(run, shutdown)
@@ -230,10 +241,8 @@ fn exit_code(results: &[StopReason], signalled: bool) -> i32 {
 /// session: the supervisor threads get a short grace period to run their own
 /// shutdown hooks, then the process exits 0.
 fn cleanup_after_signal() {
-    // TODO(package B): call scrcpy::stop_all() and remove every adb forward
-    // this process created, so SIGTERM/SIGINT tears the servers down even when
-    // a device thread is blocked in run_fleet and never reaches its own hook.
-    eprintln!("android: signal received; stopping devices");
+    freefall_android::scrcpy::stop_all();
+    eprintln!("android: signal received; stopped scrcpy servers");
 }
 
 fn run_supervisor(config: &Config, selected: &[(&str, &DeviceConfig)]) -> i32 {

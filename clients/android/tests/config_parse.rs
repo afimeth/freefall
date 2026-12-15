@@ -252,6 +252,14 @@ fn scalar_and_array_values_are_validated() {
     assert_eq!(c.android.jpeg_quality, 90);
     assert_eq!(c.android.gone_after_s, 5);
     assert_eq!(c.devices["a"].open_allow, ["a", "b"]);
+    // The shared [android] capture/scrcpy settings are copied onto each device
+    // config so the per-device backends see them on dev.cfg.
+    let d = &c.devices["a"];
+    assert_eq!(d.max_edge, 1920);
+    assert_eq!(d.jpeg_quality, 90);
+    assert_eq!(d.gone_after_s, 5);
+    assert_eq!(d.scrcpy_server, PathBuf::from("/usr/share/scrcpy/scrcpy-server"));
+    assert_eq!(d.scrcpy_version, "5.1");
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Android input: `PlannedEvent` to gestures, scrcpy control or adb fallback,
 //! and the safe entry points shared with the accessibility backend.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -349,8 +350,77 @@ fn inject_scroll(dev: &Device, x: i32, y: i32, dx: i64, dy: i64) -> Result<&'sta
     Ok("scrcpy")
 }
 
+/// One call made through the safe input entry points (tests only).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputCall {
+    Tap {
+        x: i32,
+        y: i32,
+        node: Option<crate::device::UiNode>,
+    },
+    Text {
+        text: String,
+    },
+}
+
+/// A recorded call and when it happened (tests only).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedCall {
+    pub call: InputCall,
+    pub at: Instant,
+}
+
+thread_local! {
+    static TEST_STUB: RefCell<bool> = const { RefCell::new(false) };
+    static TEST_CALLS: RefCell<Vec<RecordedCall>> = const { RefCell::new(Vec::new()) };
+    static NEXT_TAP_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static NEXT_TEXT_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Let this thread's `safe_tap`/`safe_text` record calls and return without
+/// touching a device (accessibility tests).
+#[doc(hidden)]
+pub fn enable_test_stub() {
+    TEST_STUB.with(|stub| *stub.borrow_mut() = true);
+}
+
+fn test_stub_enabled() -> bool {
+    TEST_STUB.with(|stub| *stub.borrow())
+}
+
+fn record_test_call(call: InputCall) {
+    TEST_CALLS.with(|calls| calls.borrow_mut().push(RecordedCall { call, at: Instant::now() }));
+}
+
+/// Take and clear the calls recorded on this thread.
+#[doc(hidden)]
+pub fn take_calls() -> Vec<RecordedCall> {
+    TEST_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+}
+
+/// Make the next stubbed `safe_tap` on this thread return `err`.
+#[doc(hidden)]
+pub fn fail_next_tap(err: &str) {
+    NEXT_TAP_ERROR.with(|e| *e.borrow_mut() = Some(err.to_string()));
+}
+
+/// Make the next stubbed `safe_text` on this thread return `err`.
+#[doc(hidden)]
+pub fn fail_next_text(err: &str) {
+    NEXT_TEXT_ERROR.with(|e| *e.borrow_mut() = Some(err.to_string()));
+}
+
 /// Tap at device pixels after every safety check.
 pub fn safe_tap(dev: &Device, x: i32, y: i32, node: Option<&crate::device::UiNode>) -> Result<&'static str, String> {
+    if test_stub_enabled() {
+        record_test_call(InputCall::Tap { x, y, node: node.cloned() });
+        if let Some(err) = NEXT_TAP_ERROR.with(|e| e.borrow_mut().take()) {
+            return Err(err);
+        }
+        return Ok("tap");
+    }
     safety::check(dev, &Action::Tap { x, y, node })?;
     inject_tap(dev, x, y, false)
 }
@@ -369,6 +439,13 @@ pub fn safe_key(dev: &Device, keycode: u32, meta: u32) -> Result<&'static str, S
 
 /// Text after every safety check.
 pub fn safe_text(dev: &Device, text: &str) -> Result<&'static str, String> {
+    if test_stub_enabled() {
+        record_test_call(InputCall::Text { text: text.to_string() });
+        if let Some(err) = NEXT_TEXT_ERROR.with(|e| e.borrow_mut().take()) {
+            return Err(err);
+        }
+        return Ok("text");
+    }
     safety::check(dev, &Action::Text { len: text.chars().count() })?;
     inject_text(dev, text)
 }

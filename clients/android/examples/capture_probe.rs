@@ -41,7 +41,7 @@ fn main() {
     };
     println!("device {serial}: state={:?} boot_id={boot} ({:.0} ms)", adb.state(), ms(t));
 
-    let cfg = DeviceConfig { max_edge: 1568, jpeg_quality: 80, gone_after_s: 60 };
+    let cfg = DeviceConfig { max_edge: 1568, jpeg_quality: 80, gone_after_s: 60, ..DeviceConfig::default() };
     let binding = TargetBinding { pid: 0x4E34_0001, start_time: 0 };
     let dev = Arc::new(Device::new(serial.clone(), cfg, adb, binding, boot));
     let mut cap = AndroidCapture::new(dev.clone());

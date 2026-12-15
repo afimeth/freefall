@@ -93,10 +93,8 @@ fn make_device(serial: &str, policy: Policy) -> (Arc<Device>, Calls) {
         shared: Mutex::new(Shared {
             size: (640, 800),
             last_thumb: Some(Thumb { w: 80, h: 100, px: vec![100; 8000] }),
-            frame_map: None,
             focus: Some("com.example/.Main".into()),
-            tree: None,
-            offline_since: None,
+            ..Shared::default()
         }),
         boot_id: "boot".into(),
     });
@@ -400,10 +398,8 @@ fn double_click_checks_once_for_the_pair_and_delivers_both_taps() {
         shared: Mutex::new(Shared {
             size: (640, 800),
             last_thumb: Some(Thumb { w: 80, h: 100, px: vec![100; 8000] }),
-            frame_map: None,
             focus: Some("com.example/.Main".into()),
-            tree: None,
-            offline_since: None,
+            ..Shared::default()
         }),
         boot_id: "boot".into(),
     });

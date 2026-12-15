@@ -93,6 +93,13 @@ pub struct DeviceConfig {
     pub extra_deny_labels: Vec<String>,
     pub open_allow: Vec<String>,
     pub enabled: bool,
+    /// Copied from `[android]` when the config is loaded so the per-device
+    /// backends (capture, scrcpy) see the shared settings on `dev.cfg`.
+    pub max_edge: u32,
+    pub jpeg_quality: u8,
+    pub gone_after_s: u64,
+    pub scrcpy_server: PathBuf,
+    pub scrcpy_version: String,
 }
 
 impl Default for DeviceConfig {
@@ -109,6 +116,11 @@ impl Default for DeviceConfig {
             extra_deny_labels: Vec::new(),
             open_allow: Vec::new(),
             enabled: true,
+            max_edge: 1568,
+            jpeg_quality: 80,
+            gone_after_s: 60,
+            scrcpy_server: PathBuf::from("/usr/share/scrcpy/scrcpy-server"),
+            scrcpy_version: "5.1".to_string(),
         }
     }
 }
@@ -474,7 +486,17 @@ impl Parser {
         }
         let mut devices = BTreeMap::new();
         let mut serials: BTreeMap<String, String> = BTreeMap::new();
+        let shared_max_edge = self.android.max_edge;
+        let shared_jpeg_quality = self.android.jpeg_quality;
+        let shared_gone_after_s = self.android.gone_after_s;
+        let shared_scrcpy_server = self.android.scrcpy_server.clone();
+        let shared_scrcpy_version = self.android.scrcpy_version.clone();
         for (name, mut b) in self.devices {
+            b.cfg.max_edge = shared_max_edge;
+            b.cfg.jpeg_quality = shared_jpeg_quality;
+            b.cfg.gone_after_s = shared_gone_after_s;
+            b.cfg.scrcpy_server = shared_scrcpy_server.clone();
+            b.cfg.scrcpy_version = shared_scrcpy_version.clone();
             if !b.serial_set || b.cfg.serial.trim().is_empty() {
                 return Err(format!("device {name}: missing serial"));
             }

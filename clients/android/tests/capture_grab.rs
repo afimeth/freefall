@@ -7,7 +7,7 @@ use freefall_client_core::backend::Capture;
 use freefall_client_core::privacy::CapturePlan;
 
 fn cfg() -> DeviceConfig {
-    DeviceConfig { max_edge: 1568, jpeg_quality: 80, gone_after_s: 60 }
+    DeviceConfig { max_edge: 1568, jpeg_quality: 80, gone_after_s: 60, ..DeviceConfig::default() }
 }
 
 fn full_plan(w: f64, h: f64) -> CapturePlan {

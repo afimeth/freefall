@@ -12,7 +12,7 @@ use freefall_client_core::backend::Capture;
 use freefall_client_core::privacy::CapturePlan;
 
 fn cfg(gone_after_s: u64) -> DeviceConfig {
-    DeviceConfig { max_edge: 1568, jpeg_quality: 80, gone_after_s }
+    DeviceConfig { max_edge: 1568, jpeg_quality: 80, gone_after_s, ..DeviceConfig::default() }
 }
 
 fn plan() -> CapturePlan {

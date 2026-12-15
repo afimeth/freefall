@@ -44,6 +44,7 @@ impl AdbRunner for FakeRunner {
 }
 
 pub fn device_with_runner(runner: Arc<FakeRunner>, serial: &str) -> Arc<Device> {
+    freefall_android::input::enable_test_stub();
     let adb = Adb::with_runner(serial, runner);
     #[allow(clippy::needless_update)]
     let cfg = DeviceConfig {

@@ -28,12 +28,13 @@ fn job(name: &str, serial: &str) -> Job {
 }
 
 fn online_fake() -> Arc<FakeAdb> {
-    Arc::new(
-        FakeAdb::new()
-            .on("get-state", "device\n")
+    {
+        let fake = FakeAdb::new();
+        fake.on("get-state", "device\n")
             .on("cat /proc/sys/kernel/random/boot_id", "boot-1\n")
-            .on("wm size", "Physical size: 2560x1600\n"),
-    )
+            .on("wm size", "Physical size: 2560x1600\n");
+        Arc::new(fake)
+    }
 }
 
 #[test]
@@ -323,7 +324,8 @@ fn wait_online_disconnects_a_tcp_serial_stuck_offline_and_reconnects() {
 
 #[test]
 fn wait_online_stops_when_the_flag_is_set_during_backoff() {
-    let fake = Arc::new(FakeAdb::new().on("get-state", "offline\n"));
+    let fake = Arc::new(FakeAdb::new());
+    fake.on("get-state", "offline\n");
     let adb = Adb::with_runner("100.68.242.35:5555", fake.clone());
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
@@ -340,7 +342,8 @@ fn wait_online_stops_when_the_flag_is_set_during_backoff() {
 fn reconnect_hook_runs_at_most_once_per_five_minutes() {
     let marker = std::env::temp_dir().join(format!("freefall-android-hook-{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&marker);
-    let fake = Arc::new(FakeAdb::new().on("get-state", "offline\n"));
+    let fake = Arc::new(FakeAdb::new());
+    fake.on("get-state", "offline\n");
     let adb = Adb::with_runner("serial", fake);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
@@ -372,7 +375,11 @@ fn reconnect_hook_runs_at_most_once_per_five_minutes() {
 
 #[cfg(unix)]
 fn adb_offline() -> Adb {
-    Adb::with_runner("serial", Arc::new(FakeAdb::new().on("get-state", "offline\n")))
+    {
+        let fake = Arc::new(FakeAdb::new());
+        fake.on("get-state", "offline\n");
+        Adb::with_runner("serial", fake)
+    }
 }
 
 #[cfg(unix)]

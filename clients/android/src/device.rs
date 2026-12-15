@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use freefall_client_core::privacy::{ProcessProbe, TargetBinding};
 
 use crate::adb::Adb;
-use crate::config::DeviceConfig;
+pub use crate::config::DeviceConfig;
 
 /// One Android device as a fleet machine.
 pub struct Device {
@@ -41,6 +41,27 @@ impl std::fmt::Debug for Device {
 }
 
 impl Device {
+    /// Build a device and seed the shared state with its boot id.
+    pub fn new(
+        name: impl Into<String>,
+        cfg: DeviceConfig,
+        adb: Adb,
+        binding: TargetBinding,
+        boot_id: String,
+    ) -> Device {
+        Device {
+            name: name.into(),
+            cfg,
+            adb,
+            binding,
+            shared: Mutex::new(Shared {
+                boot_id_now: Some(boot_id.clone()),
+                ..Shared::default()
+            }),
+            boot_id,
+        }
+    }
+
     /// The shared state, without panicking on a poisoned lock.
     pub fn shared(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
@@ -321,6 +342,17 @@ mod tests {
         );
         assert_eq!(parse_wm_size("Physical size: 1080x1920\nOverride size: 0x0\n"), Some((1080, 1920)));
         assert_eq!(parse_wm_size("garbage"), None);
+    }
+
+    #[test]
+    fn device_new_seeds_the_boot_id_probe() {
+        let serial = format!("new-test-{}", std::process::id());
+        let adb = Adb::with_runner(&serial, std::sync::Arc::new(crate::testing::FakeAdb::new()));
+        let binding = stand_in_binding(&serial, "boot-7");
+        let dev = Device::new("tab", DeviceConfig::default(), adb, binding, "boot-7".into());
+        assert_eq!(dev.name, "tab");
+        assert_eq!(dev.shared().boot_id_now.as_deref(), Some("boot-7"));
+        assert_eq!(BootProbe(std::sync::Arc::new(dev)).start_time(binding.pid), Some(binding.start_time));
     }
 
     #[test]

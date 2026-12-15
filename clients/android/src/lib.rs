@@ -15,21 +15,34 @@ use png as _;
 use roxmltree as _;
 
 pub mod adb;
+pub mod ax;
+pub mod capture;
 pub mod config;
 pub mod device;
+pub mod image;
+pub mod input;
+pub mod keys;
+pub mod launch;
+pub mod safety;
+pub mod scrcpy;
 pub mod supervisor;
 pub mod testing;
+pub mod uitree;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{Args, RealSetup};
 use freefall_client_core::session::Launcher;
 
+use crate::ax::AndroidAx;
+use crate::capture::AndroidCapture;
 use crate::config::{AndroidConfig, DeviceConfig};
-use crate::device::Device;
+use crate::device::{BootProbe, Device};
+use crate::input::AndroidInput;
 
 pub const CLIENT_NAME: &str = "freefall-android/0.1";
 
@@ -76,14 +89,57 @@ where
     Ok(setup_from(dev, backends, launcher))
 }
 
-/// The real per-device setup.
-///
-/// Final wiring of packages A (capture), B (input/launch) and C (UI tree) into
-/// this function happens after those modules land; until then the binary
-/// reports this clearly instead of pretending to capture or inject input.
+/// Background UI-tree workers, one per device serial, kept alive for the
+/// process lifetime (replaced if a device session is rebuilt after a reboot).
+fn tree_workers() -> &'static Mutex<HashMap<String, uitree::TreeWorker>> {
+    static WORKERS: OnceLock<Mutex<HashMap<String, uitree::TreeWorker>>> = OnceLock::new();
+    WORKERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn keep_tree_worker(dev: &Arc<Device>) {
+    let mut workers = tree_workers().lock().unwrap_or_else(|e| e.into_inner());
+    workers.insert(dev.adb.serial().to_string(), uitree::spawn_worker(dev.clone()));
+}
+
+/// The real per-device setup: capture (A), input/open/safety (B), UI tree (C)
+/// and the boot-id process probe bound to this device's stand-in binding.
 pub fn device_setup(dev: &Arc<Device>, _android: &AndroidConfig) -> Result<RealSetup, String> {
-    Err(format!(
-        "device {}: Android backends (capture/input/ui tree) are not wired yet",
-        dev.name
-    ))
+    keep_tree_worker(dev);
+    let backends = Backends {
+        capture: Box::new(AndroidCapture::new(dev.clone())),
+        ax: Box::new(AndroidAx::new(dev.clone())),
+        input: Box::new(AndroidInput::new(dev.clone())),
+        probe: Box::new(BootProbe(dev.clone())),
+    };
+    Ok(setup_from(dev, backends, launch::open_app))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Policy;
+    use crate::device::stand_in_binding;
+    use crate::testing::FakeAdb;
+
+    #[test]
+    fn device_setup_wires_capture_input_ax_and_boot_probe() {
+        let serial = format!("setup-test-{}", std::process::id());
+        let fake = Arc::new(FakeAdb::new());
+        fake.on("boot_id", "boot-1\n");
+        let cfg = DeviceConfig {
+            serial: serial.clone(),
+            screen: "phone".into(),
+            mode: Mode::Drive,
+            policy: Policy::Playground,
+            ..Default::default()
+        };
+        let binding = stand_in_binding(&serial, "boot-1");
+        let dev = Arc::new(Device::new("oppo", cfg, fake.adb(&serial), binding, "boot-1".into()));
+        let setup = device_setup(&dev, &AndroidConfig::default()).unwrap();
+        assert_eq!(setup.binding, Some(binding));
+        assert_eq!(setup.screen_names, vec![(1, "phone".to_string())]);
+        assert!(setup.launcher.is_some());
+        assert_eq!(setup.backends.input.name(), "scrcpy");
+        assert_eq!(setup.backends.probe.start_time(binding.pid), Some(binding.start_time));
+    }
 }

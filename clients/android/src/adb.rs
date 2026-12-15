@@ -414,15 +414,20 @@ mod tests {
         use crate::testing::FakeAdb;
         use std::sync::Arc;
 
-        let fake = Arc::new(FakeAdb::new().on("get-state", "device\n"));
+        let fake = Arc::new(FakeAdb::new());
+        fake.on("get-state", "device\n");
         assert_eq!(fake.adb("s").state(), AdbState::Device);
-        let fake = Arc::new(FakeAdb::new().on("get-state", "offline\n"));
+        let fake = Arc::new(FakeAdb::new());
+        fake.on("get-state", "offline\n");
         assert_eq!(fake.adb("s").state(), AdbState::Offline);
-        let fake = Arc::new(FakeAdb::new().on("get-state", "unauthorized\n"));
+        let fake = Arc::new(FakeAdb::new());
+        fake.on("get-state", "unauthorized\n");
         assert_eq!(fake.adb("s").state(), AdbState::Unauthorized);
-        let fake = Arc::new(FakeAdb::new().on_error("get-state", "error: device 's' not found"));
+        let fake = Arc::new(FakeAdb::new());
+        fake.on_error("get-state", "error: device 's' not found");
         assert_eq!(fake.adb("s").state(), AdbState::Missing);
-        let fake = Arc::new(FakeAdb::new().on_error("get-state", "adb: device offline"));
+        let fake = Arc::new(FakeAdb::new());
+        fake.on_error("get-state", "adb: device offline");
         assert_eq!(fake.adb("s").state(), AdbState::Offline);
     }
 
@@ -431,24 +436,21 @@ mod tests {
         use crate::testing::FakeAdb;
         use std::sync::Arc;
 
-        let fake = Arc::new(
-            FakeAdb::new()
-                .on("shell cat /proc/sys/kernel/random/boot_id", "boot-1\n")
-                .on("exec-out screencap -p", vec![0x89, b'P', b'N', b'G']),
-        );
+        let fake = Arc::new(FakeAdb::new());
+        fake.on("shell cat /proc/sys/kernel/random/boot_id", "boot-1\n")
+            .on("exec-out screencap -p", vec![0x89, b'P', b'N', b'G']);
         let adb = fake.adb("100.68.242.35:5555");
         assert_eq!(adb.boot_id().unwrap(), "boot-1");
         assert_eq!(adb.exec_out("screencap -p", Duration::from_secs(1)).unwrap(), vec![0x89, b'P', b'N', b'G']);
         assert_eq!(fake.calls()[0][..3], ["-s", "100.68.242.35:5555", "shell"]);
 
-        let fake = Arc::new(FakeAdb::new().on_error("shell wm size", "error: device offline"));
+        let fake = Arc::new(FakeAdb::new());
+        fake.on_error("shell wm size", "error: device offline");
         let e = fake.adb("s").shell("wm size", Duration::from_secs(1)).unwrap_err();
         assert!(e.starts_with(ADB_OFFLINE), "{e}");
 
-        let fake = Arc::new(FakeAdb::new().on_error(
-            "shell uiautomator dump",
-            "adb_timeout: /usr/bin/adb timed out after 10.0s",
-        ));
+        let fake = Arc::new(FakeAdb::new());
+        fake.on_error("shell uiautomator dump", "adb_timeout: /usr/bin/adb timed out after 10.0s");
         let e = fake.adb("s").shell("uiautomator dump", Duration::from_secs(10)).unwrap_err();
         assert!(e.starts_with(ADB_TIMEOUT), "{e}");
         assert!(!e.starts_with(ADB_OFFLINE), "{e}");
@@ -459,7 +461,8 @@ mod tests {
         use crate::testing::FakeAdb;
         use std::sync::Arc;
 
-        let fake = Arc::new(FakeAdb::new().on("disconnect 10.0.0.2:5555", "disconnected 10.0.0.2:5555\n"));
+        let fake = Arc::new(FakeAdb::new());
+        fake.on("disconnect 10.0.0.2:5555", "disconnected 10.0.0.2:5555\n");
         let adb = fake.adb("10.0.0.2:5555");
         assert!(adb.disconnect().is_ok());
         let calls = fake.calls();
