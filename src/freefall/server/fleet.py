@@ -504,8 +504,12 @@ class Router:
         except ValueError:
             return await self.fail(origin, "fleet_busy",
                                    f"{target.fleet_machine} is busy with another task. Stop it first or try again.")
-        self._cancel_focus_off(target)
-        await self.fleet.focus(target, display, True)
+        # No await between the idle check and start(): start() claims the
+        # target (self.job) synchronously, so a second request racing this one
+        # cannot move target.display or the client's focus under a task that
+        # already runs there. The focus goes out right after; the task waits
+        # for a frame newer than fresh_after, so it plans on the new focus.
+        previous = target.display, target.fresh_after, target.request_pointer
         target.display = display
         target.fresh_after = target.clock.now()  # plan on frames from the new focus only
         target.request_pointer = pointer if not remote else None  # a pointer on another screen means nothing here
@@ -518,10 +522,12 @@ class Router:
         except (ValueError, DryRunOnly) as exc:
             if remote:
                 self._unmirror(origin, target)
-            self._schedule_focus_off(target, display)
+            target.display, target.fresh_after, target.request_pointer = previous
             code = "dry_run_only" if isinstance(exc, DryRunOnly) else "task"
             await origin.emit("error", code=code, message=str(exc)[:300], machine=target.fleet_machine)
             return None
+        self._cancel_focus_off(target)
+        await self.fleet.focus(target, display, True)
         st.last = (target.fleet_machine, display, self.clock())
         if remote:
             await origin.emit("fleet.routed", v=1, task_id=desc["task_id"], machine=target.fleet_machine,

@@ -350,3 +350,29 @@ def test_requests_false_runs_only_on_its_own_machine():
         await fl.router.handle(msi, "on monster, open Kate")
         assert started == ["msi"]
     run(go())
+
+
+def test_racing_requests_cannot_move_a_running_task_to_another_screen():
+    """Two origins route to one target at the same moment: the second gets
+    fleet_busy and neither the target's display nor its client focus moves
+    under the task that won."""
+    async def go():
+        fl, msi, monster, berivan = await fleet3()
+        send = monster.ws.send
+
+        async def slow_send(msg):  # a real socket yields on send
+            await asyncio.sleep(0)
+            await send(msg)
+
+        monster.ws.send = slow_send
+        first = asyncio.create_task(fl.router.handle(msi, "on monster screen 1, open Kate"))
+        second = asyncio.create_task(fl.router.handle(berivan, "on monster screen 2, open Files"))
+        await asyncio.gather(first, second)
+        assert monster.job is not None and not monster.job.done()
+        assert monster.display == 1
+        focus = monster.ws.of("fleet.focus")
+        assert focus == [{"v": 1, "display": 1, "active": True}], focus
+        assert berivan.ws.of("error")[-1]["code"] == "fleet_busy"
+        monster.job.cancel()
+        await asyncio.gather(monster.job, return_exceptions=True)
+    run(go())
