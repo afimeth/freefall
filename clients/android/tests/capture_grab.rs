@@ -52,6 +52,33 @@ fn grab_rejects_plan_for_another_display_size() {
 }
 
 #[test]
+fn rotation_mid_session_updates_bounds_so_the_next_grab_matches() {
+    let png = solid_png(1080, 1920, [0, 0, 0]);
+    let (fake, dev) = setup(cfg(), &png);
+    let mut cap = AndroidCapture::new(dev.clone());
+
+    cap.grab(1, &full_plan(1080.0, 1920.0)).expect("portrait grab");
+    assert_eq!(cap.display_bounds(1), Some([0.0, 0.0, 1080.0, 1920.0]));
+
+    // The device rotates; the core still sends the old bounds for one grab.
+    fake.on("screencap", solid_png(1920, 1080, [0, 0, 0]));
+    let err = cap.grab(1, &full_plan(1080.0, 1920.0)).unwrap_err();
+    assert_eq!(err, "capture_stale: display size changed");
+
+    // The rejected screencap still records the rotated geometry, so the next
+    // display_bounds/displays and the retry grab agree with the new frame.
+    assert_eq!(dev.shared.lock().unwrap().size, (1920, 1080));
+    assert_eq!(cap.displays()[0].width_pt, 1920.0);
+    assert_eq!(cap.displays()[0].height_pt, 1080.0);
+    assert_eq!(cap.display_bounds(1), Some([0.0, 0.0, 1920.0, 1080.0]));
+    assert_eq!(cap.windows()[0].rect, [0.0, 0.0, 1920.0, 1080.0]);
+
+    let frame = cap.grab(1, &full_plan(1920.0, 1080.0)).expect("landscape grab");
+    assert_eq!((frame.width, frame.height), (1568, 882));
+    assert_eq!(frame.owner, Some(binding()));
+}
+
+#[test]
 fn displays_and_bounds_follow_rotation() {
     let png = solid_png(1080, 1920, [0, 0, 0]);
     let (fake, dev) = setup(cfg(), &png);

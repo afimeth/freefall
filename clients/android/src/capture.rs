@@ -124,6 +124,11 @@ impl Capture for AndroidCapture {
         let img = image::decode_png(&png).map_err(|e| format!("capture_stale: bad screencap ({e})"))?;
         let (dw, dh) = (img.width, img.height);
         if !region_matches(plan.region, [0.0, 0.0, dw as f64, dh as f64]) {
+            // Record the new geometry right away so the next displays() and
+            // display_bounds() call returns the rotated size and the retry
+            // after this stale error uses bounds that match the screencap.
+            let mut shared = self.dev.shared.lock().unwrap_or_else(|e| e.into_inner());
+            shared.size = (dw, dh);
             return Err("capture_stale: display size changed".to_string());
         }
         let thumb = image::thumb(&img);
