@@ -148,6 +148,17 @@ def test_route_table():
     run(go())
 
 
+def test_configured_machine_that_is_offline_is_not_unknown():
+    async def go():
+        fl = Fleet(config(tokens={"apache": "sha256:" + "0" * 64}), decider=StubDecider(fail=True), focus_grace_s=0)
+        msi = await member(fl, "msi")
+        await member(fl, "monster")
+        d = await fl.router.route(msi, "on apache, open Kate")
+        assert isinstance(d, Reject) and d.code == "fleet_unknown_machine"
+        assert d.message.startswith("apache is not connected")
+    run(go())
+
+
 def test_single_screen_needs_no_question():
     async def go():
         fl = Fleet(config(), decider=StubDecider(fail=True), focus_grace_s=0)

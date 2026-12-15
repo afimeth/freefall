@@ -229,8 +229,12 @@ class Router:
         return self.origins.setdefault(origin.id, OriginState())
 
     def names(self) -> dict[str, str]:
-        """lowercase name -> machine, for members and [fleet.aliases]."""
+        """lowercase name -> machine, for members, configured machines (so an
+        offline one is "not connected", not unknown) and [fleet.aliases]."""
         out = {m: m for m in self.fleet.members}
+        for m in [self.cfg.fleet.machine, *self.cfg.fleet.tokens]:
+            if m:
+                out.setdefault(m.lower(), m)
         for alias, machine in self.cfg.fleet.aliases.items():
             out.setdefault(alias.lower(), machine)
         return out
