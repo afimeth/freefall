@@ -152,3 +152,16 @@ fn buttons_axes_and_portal_ops() {
     assert!(ops(&[PlannedEvent::KeyDown { key: "hyper".into() }], &streams).is_err());
     assert!(ops(&[PlannedEvent::Unicode { text: "a\u{7}".into() }], &streams).is_err());
 }
+
+#[test]
+fn remote_desktop_keeps_its_token_unless_the_portal_said_no() {
+    use freefall_linux::input::portal_rd::{SetupError, before_start};
+    // The portal is not up yet at login: a D-Bus error never used the token.
+    let e = before_start("connect", false, "org.freedesktop.portal.Desktop was not provided");
+    assert!(!e.drop_token);
+    assert!(e.msg.starts_with("remote desktop portal: connect: "));
+    // A portal response (cancelled, refused) refuses it.
+    assert!(before_start("SelectDevices", true, "cancelled").drop_token);
+    // After Start the old token is used up.
+    assert!(SetupError::from("drive input needs both keyboard and pointer access".to_string()).drop_token);
+}

@@ -198,11 +198,11 @@ fn portal_thread(
         let started = setup(token.as_deref()).await;
         let (rd, session, streams, new_token) = match started {
             Ok(s) => s,
-            Err(e) => {
-                if had_token {
+            Err(SetupError { msg, drop_token }) => {
+                if had_token && drop_token {
                     let _ = store.save(None);
                 }
-                let _ = setup_tx.send(Err(e));
+                let _ = setup_tx.send(Err(msg));
                 return;
             }
         };
@@ -226,14 +226,35 @@ type Started = (
     Option<String>,
 );
 
-async fn setup(token: Option<&str>) -> Result<Started, String> {
+/// Why setup failed, and whether the stored token is spent or refused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetupError {
+    pub msg: String,
+    pub drop_token: bool,
+}
+
+impl From<String> for SetupError {
+    /// After `Start`: the old token is used up (or the grant is unusable).
+    fn from(msg: String) -> Self {
+        SetupError { msg, drop_token: true }
+    }
+}
+
+/// A portal call that failed before `Start`. A portal response (the user or
+/// the portal said no) refuses the token; a D-Bus failure (the portal is not
+/// up yet at login, a broken connection) never used it, so it is kept.
+pub fn before_start(what: &str, refused: bool, e: impl std::fmt::Display) -> SetupError {
+    SetupError { msg: format!("remote desktop portal: {what}: {e}"), drop_token: refused }
+}
+
+async fn setup(token: Option<&str>) -> Result<Started, SetupError> {
     use ashpd::desktop::PersistMode;
     use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions};
     use ashpd::desktop::screencast::{Screencast, SelectSourcesOptions, SourceType};
 
     let err = |what: &str| {
         let what = what.to_string();
-        move |e: ashpd::Error| format!("remote desktop portal: {what}: {e}")
+        move |e: ashpd::Error| before_start(&what, matches!(e, ashpd::Error::Response(_)), e)
     };
     let rd = RemoteDesktop::new().await.map_err(err("connect"))?;
     let sc = Screencast::new().await.map_err(err("screencast interface"))?;
@@ -257,18 +278,19 @@ async fn setup(token: Option<&str>) -> Result<Started, String> {
     let selected = rd
         .start(&session, None, Default::default())
         .await
-        .map_err(err("Start"))?
+        .map_err(|e| SetupError::from(format!("remote desktop portal: Start: {e}")))?
         .response()
         .map_err(|e| match e {
             ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => {
                 "drive input was not approved (the remote desktop dialog was cancelled)".to_string()
             }
             e => format!("remote desktop portal: Start: {e}"),
-        })?;
+        })
+        .map_err(SetupError::from)?;
     let devices = selected.devices();
     if !devices.contains(DeviceType::Keyboard) || !devices.contains(DeviceType::Pointer) {
         let _ = session.close().await;
-        return Err("drive input needs both keyboard and pointer access".into());
+        return Err(SetupError::from("drive input needs both keyboard and pointer access".to_string()));
     }
     let mut streams: Streams = selected
         .streams()
@@ -281,7 +303,9 @@ async fn setup(token: Option<&str>) -> Result<Started, String> {
         .collect();
     if streams.is_empty() {
         let _ = session.close().await;
-        return Err("drive input needs the screens shared too (no monitor stream in the remote desktop session)".into());
+        return Err(SetupError::from(
+            "drive input needs the screens shared too (no monitor stream in the remote desktop session)".to_string(),
+        ));
     }
     streams.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]).then(a.1[1].total_cmp(&b.1[1])));
     Ok((rd, session, streams, selected.restore_token().map(str::to_owned)))
