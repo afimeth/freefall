@@ -348,6 +348,29 @@ fn current_front_package(dev: &Device) -> Option<String> {
     shared.focus.as_deref().and_then(front_package).map(str::to_string)
 }
 
+/// Read the window fresh and require a real app focus. Fail closed on the
+/// notification shade, RemoteInput/StatusBar/systemui, and unknown or non-app
+/// focus so a missing parse can never silently disable the safety rules.
+fn fresh_app_focus(dev: &Device) -> Result<(String, String), String> {
+    let (fresh, window) = dev
+        .adb
+        .focus_with_window()
+        .map_err(|_| "compose_guard: cannot read focus".to_string())?;
+    if crate::adb::shade_or_remote_input_focused(&window) {
+        return Err("compose_guard: notification shade or remote input focused".into());
+    }
+    let Some(focus) = fresh else {
+        return Err("compose_guard: unknown focus".into());
+    };
+    let Some(pkg) = front_package(&focus).map(str::to_string) else {
+        return Err("compose_guard: non-app focus".into());
+    };
+    if pkg == "com.android.systemui" {
+        return Err("compose_guard: systemui focused".into());
+    }
+    Ok((focus, pkg))
+}
+
 fn check_compose_guard(dev: &Device, a: &Action<'_>) -> Result<(), String> {
     let (points, cx, cy, enter, typed) = match a {
         Action::Tap { x, y, .. } => (None, Some(*x), Some(*y), false, false),
@@ -361,22 +384,7 @@ fn check_compose_guard(dev: &Device, a: &Action<'_>) -> Result<(), String> {
         // when the focus is unknown/system UI/not an app, and must still match
         // the frame the model is acting on. This closes the in-batch
         // launcher->chat and notification-shade quick-reply paths.
-        let (fresh, window) = dev
-            .adb
-            .focus_with_window()
-            .map_err(|_| "compose_guard: cannot read focus".to_string())?;
-        if crate::adb::shade_or_remote_input_focused(&window) {
-            return Err("compose_guard: notification shade or remote input focused".into());
-        }
-        let Some(focus) = fresh else {
-            return Err("compose_guard: unknown focus".into());
-        };
-        let Some(pkg) = front_package(&focus).map(str::to_string) else {
-            return Err("compose_guard: non-app focus".into());
-        };
-        if pkg == "com.android.systemui" {
-            return Err("compose_guard: systemui focused".into());
-        }
+        let (focus, pkg) = fresh_app_focus(dev)?;
         let shared_focus = {
             let shared = dev.shared.lock().unwrap_or_else(|e| e.into_inner());
             shared.focus.clone()
@@ -389,7 +397,10 @@ fn check_compose_guard(dev: &Device, a: &Action<'_>) -> Result<(), String> {
         }
         return Ok(());
     }
-    let Some(pkg) = current_front_package(dev) else { return Ok(()) };
+    // Tap and Swipe must read the window fresh too: a shade/RemoteInput or
+    // unknown focus must not fall back to the app name cached in Shared or
+    // skip the bottom-of-screen compose guard (notification quick replies).
+    let (_focus, pkg) = fresh_app_focus(dev)?;
     if !is_compose_package(dev, &pkg) {
         return Ok(());
     }
@@ -1029,6 +1040,57 @@ mod tests {
             assert!(safety_check_text(&dev).is_err(), "{serial} text should be refused");
             // Non-enter keys do not go through the compose focus validation.
             assert_eq!(check(&dev, &Action::Key { code: 4 }), Ok(()), "{serial}");
+        }
+    }
+
+    #[test]
+    fn compose_guard_refuses_shade_remote_input_systemui_and_unknown_taps_everywhere() {
+        let fixtures = [
+            (
+                "s-tap-shade",
+                "  mCurrentFocus=Window{a1 u0 NotificationShade}\n  mFocusedApp=ActivityRecord{2 u0 com.whatsapp/.Chat t7}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n",
+                "compose_guard: notification shade or remote input focused",
+            ),
+            (
+                "s-tap-remote",
+                "  mCurrentFocus=Window{a1 u0 RemoteInput}\n  mFocusedApp=ActivityRecord{2 u0 com.whatsapp/.Chat t7}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n",
+                "compose_guard: notification shade or remote input focused",
+            ),
+            (
+                "s-tap-systemui",
+                "  mCurrentFocus=Window{a1 u0 com.android.systemui/com.android.systemui.statusbar.phone.StatusBar}\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n",
+                "compose_guard: notification shade or remote input focused",
+            ),
+            (
+                "s-tap-nofocus",
+                "  mCurrentFocus=null\n  mShowingLockscreen=false\n  isKeyguardShowing=false\n",
+                "compose_guard: unknown focus",
+            ),
+        ];
+        for (serial, window, expected) in fixtures {
+            let (dev, fake) = controllable_device(
+                serial,
+                crate::config::Policy::Playground,
+                "com.whatsapp/.Chat",
+            );
+            fake.on("dumpsys window", window);
+            // Both the bottom-300px send area (height 800 -> y >= 500) and
+            // mid-screen taps must fail closed while shade/unknown focus is up.
+            for y in [700, 400] {
+                assert_eq!(
+                    check(&dev, &Action::Tap { x: 100, y, node: None }),
+                    Err(expected.into()),
+                    "{serial} tap y={y}"
+                );
+            }
+            assert_eq!(
+                check(&dev, &Action::Swipe { from: (100, 700), to: (100, 100) }),
+                Err(expected.into()),
+                "{serial} swipe"
+            );
+            // HOME and BACK stay allowed.
+            assert_eq!(check(&dev, &Action::Key { code: 3 }), Ok(()), "{serial} home");
+            assert_eq!(check(&dev, &Action::Key { code: 4 }), Ok(()), "{serial} back");
         }
     }
 

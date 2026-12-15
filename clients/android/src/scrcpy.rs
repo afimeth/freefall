@@ -259,6 +259,39 @@ static SCID_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// final stop pass.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    /// Per-test override so the shutdown test never flips the process-global
+    /// flag while other lib tests call `send` in parallel.
+    static TEST_STOPPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn is_stopping() -> bool {
+    #[cfg(test)]
+    if TEST_STOPPING.with(|c| c.get()) {
+        return true;
+    }
+    STOPPING.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+struct StoppingForTest;
+
+#[cfg(test)]
+impl StoppingForTest {
+    fn enter() -> Self {
+        TEST_STOPPING.with(|c| c.set(true));
+        StoppingForTest
+    }
+}
+
+#[cfg(test)]
+impl Drop for StoppingForTest {
+    fn drop(&mut self) {
+        TEST_STOPPING.with(|c| c.set(false));
+    }
+}
+
 fn states() -> &'static StateMap {
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -365,7 +398,7 @@ fn stderr_is_version_mismatch(stderr: &str) -> bool {
 }
 
 fn start_server(dev: &Device) -> Result<ServerHandle, StartError> {
-    if STOPPING.load(Ordering::SeqCst) {
+    if is_stopping() {
         return Err(StartError::Unavailable("input_unavailable: stopping".into()));
     }
     let version = dev.cfg.scrcpy_version.as_str();
@@ -470,7 +503,7 @@ pub fn is_fallback(dev: &Device) -> bool {
 }
 
 fn try_send_locked(dev: &Device, serial: &str, st: &mut DeviceState, bytes: &[u8]) -> Result<bool, String> {
-    if STOPPING.load(Ordering::SeqCst) {
+    if is_stopping() {
         return Err("input_unavailable: stopping".into());
     }
     if st.fallback {
@@ -734,10 +767,9 @@ mod tests {
             shared: Mutex::new(Shared::default()),
             boot_id: "boot".into(),
         };
-        STOPPING.store(true, Ordering::SeqCst);
+        let _stopping = StoppingForTest::enter();
         let msg = ControlMessage::Text("x".into());
         let res = send(&dev, &msg);
-        STOPPING.store(false, Ordering::SeqCst);
         assert_eq!(res, Err("input_unavailable: stopping".into()));
         assert!(fake.calls().is_empty());
     }

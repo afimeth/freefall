@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::device::Device;
-use crate::input::shell_quote;
+use crate::adb::sh_quote;
 use crate::safety::{self, front_package, Action};
 use crate::scrcpy;
 
@@ -215,7 +215,7 @@ pub fn open_app(name: &str) -> Result<&'static str, String> {
     {
         component
     } else {
-        shell_quote(&component)
+        sh_quote(&component)
     };
     let cmd = format!(
         "am start -n {safe_component} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000"

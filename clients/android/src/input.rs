@@ -304,20 +304,6 @@ fn inject_key_press(dev: &Device, keycode: u32, meta: u32) -> Result<&'static st
     Ok("scrcpy")
 }
 
-/// Quote one argument for the device shell (single-quote escaping).
-pub fn shell_quote(s: &str) -> String {
-    let mut out = String::from("'");
-    for c in s.chars() {
-        if c == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(c);
-        }
-    }
-    out.push('\'');
-    out
-}
-
 /// Printable ASCII, the only text INJECT_TEXT (and adb input text) can send.
 pub fn printable_ascii(text: &str) -> bool {
     text.bytes().all(|b| (0x20..=0x7e).contains(&b))
@@ -330,7 +316,7 @@ pub fn adb_input_text_arg(text: &str) -> Result<String, String> {
         return Err("text_unsupported".into());
     }
     let escaped: String = text.chars().map(|c| if c == ' ' { "%s".to_string() } else { c.to_string() }).collect();
-    Ok(shell_quote(&escaped))
+    Ok(crate::adb::sh_quote(&escaped))
 }
 
 fn inject_text(dev: &Device, text: &str) -> Result<&'static str, String> {
@@ -767,7 +753,7 @@ mod tests {
         assert_eq!(adb_input_text_arg("ç"), Err("text_unsupported".into()));
         assert!(printable_ascii("abc ~"));
         assert!(!printable_ascii("a\nb"));
-        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        assert_eq!(crate::adb::sh_quote("a'b"), "'a'\\''b'");
     }
 
     #[test]
@@ -909,7 +895,10 @@ mod tests {
             .iter()
             .filter(|a| a.get(3).map(String::as_str) == Some("dumpsys window"))
             .count();
-        assert_eq!(dumpsys, 2, "one full check (keyguard + focus) for the pair");
+        assert_eq!(
+            dumpsys, 3,
+            "one full check (keyguard, compose-guard fresh focus, fresh focus) for the pair"
+        );
         let taps: Vec<String> = recorded
             .iter()
             .filter_map(|a| a.get(3))
