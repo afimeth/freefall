@@ -1,0 +1,25 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.example.settings" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1080,1920]">
+    <node index="0" text="" resource-id="" class="android.widget.LinearLayout" package="com.example.settings" content-desc="" checkable="false" clickable="false" enabled="true" bounds="[0,0][1080,120]">
+      <node index="0" text="Settings" resource-id="com.example.settings:id/title" class="android.widget.TextView" package="com.example.settings" content-desc="" checkable="false" clickable="false" enabled="true" bounds="[40,20][300,80]" />
+      <node index="1" text="" resource-id="com.example.settings:id/search" class="android.widget.ImageView" package="com.example.settings" content-desc="Search" checkable="false" clickable="true" enabled="true" bounds="[900,20][1040,100]" />
+    </node>
+    <node index="1" text="hello" resource-id="com.example.settings:id/search_field" class="android.widget.EditText" package="com.example.settings" content-desc="" hint="Search settings" checkable="false" clickable="true" enabled="true" editable="true" password="false" bounds="[40,140][1040,240]" />
+    <node index="2" text="" resource-id="" class="android.widget.ListView" package="com.example.settings" content-desc="" checkable="false" clickable="false" enabled="true" bounds="[0,260][1080,1300]">
+      <node index="0" text="" resource-id="" class="android.widget.LinearLayout" package="com.example.settings" content-desc="" checkable="false" clickable="true" enabled="true" bounds="[0,260][1080,420]">
+        <node index="0" text="Wi-Fi" resource-id="com.example.settings:id/wifi_title" class="android.widget.TextView" package="com.example.settings" content-desc="" checkable="false" clickable="false" enabled="true" bounds="[40,280][400,340]" />
+        <node index="1" text="On" resource-id="com.example.settings:id/wifi_status" class="android.widget.TextView" package="com.example.settings" content-desc="" checkable="false" clickable="false" enabled="true" bounds="[40,340][200,380]" />
+        <node index="2" text="" resource-id="com.example.settings:id/wifi_switch" class="android.widget.Switch" package="com.example.settings" content-desc="Wi-Fi switch" checkable="true" checked="true" clickable="true" enabled="true" bounds="[800,280][1000,400]" />
+      </node>
+      <node index="1" text="" resource-id="" class="android.widget.LinearLayout" package="com.example.settings" content-desc="" checkable="false" clickable="true" enabled="true" bounds="[0,420][1080,580]">
+        <node index="0" text="Bluetooth" resource-id="com.example.settings:id/bt_title" class="android.widget.TextView" package="com.example.settings" content-desc="" checkable="false" clickable="false" enabled="true" bounds="[40,440][400,500]" />
+        <node index="1" text="Off" resource-id="com.example.settings:id/bt_status" class="android.widget.TextView" package="com.example.settings" content-desc="" checkable="false" clickable="false" enabled="true" bounds="[40,500][200,540]" />
+      </node>
+      <node index="2" text="Battery saver" resource-id="com.example.settings:id/battery_saver" class="android.widget.CheckBox" package="com.example.settings" content-desc="" checkable="true" clickable="true" enabled="true" bounds="[40,600][500,680]" />
+    </node>
+    <node index="3" text="Done" resource-id="com.example.settings:id/done" class="android.widget.Button" package="com.example.settings" content-desc="" checkable="false" clickable="true" enabled="false" bounds="[100,1500][500,1600]" />
+    <node index="4" text="Other app" resource-id="com.other.app:id/other_button" class="android.widget.Button" package="com.other.app" content-desc="" checkable="false" clickable="true" enabled="true" bounds="[0,1600][1080,1700]" />
+    <node index="5" text="12:00" resource-id="com.android.systemui:id/clock" class="android.widget.TextView" package="com.android.systemui" content-desc="Clock" checkable="false" clickable="false" enabled="true" bounds="[0,0][200,40]" />
+  </node>
+</hierarchy>
