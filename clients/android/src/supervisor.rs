@@ -4,9 +4,13 @@
 //! - An ended capture (`capture_ended: ...`, including a rebooted device whose
 //!   boot id changed) stops the server for that device and starts the loop
 //!   again with a fresh stand-in binding.
+//! - An adb failure outside the fleet loop (`adb_offline`, `capture_stale`)
+//!   also runs the shutdown hook and restarts the device after `RETRY_S`.
 //! - A rejected token (`AUTH_REJECTED`) stops that device for good.
-//! - Any other error (policy/config, bad token file, remote brain refusal) also
-//!   stops that device for good; other devices keep running.
+//! - A config/policy refusal (drive mode without `allow_headless_drive`, a bad
+//!   token file) stops that device for good with `StopReason::Config`; other
+//!   permanent errors stop it with `StopReason::Fatal`. Other devices keep
+//!   running.
 //!
 //! Short adb drops stay inside `run_fleet`: capture reports `capture_stale`,
 //! the WebSocket reconnects with core's backoff, and the machine stays in the
@@ -21,7 +25,7 @@ use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args};
 use freefall_client_core::transport::AUTH_REJECTED;
 
-use crate::adb::{Adb, AdbState};
+use crate::adb::{ADB_OFFLINE, Adb, AdbState};
 use crate::config::{AndroidConfig, DeviceConfig};
 use crate::device::{Device, Shared, parse_wm_size, set_current, stand_in_binding};
 
@@ -47,7 +51,10 @@ pub enum StopReason {
     Stopped,
     /// The brain rejected the device's token: no retry.
     AuthRejected,
-    /// A policy or config error that a restart cannot fix.
+    /// A config/policy refusal that a restart cannot fix; the process exits 2
+    /// so systemd's RestartPreventExitStatus applies.
+    Config(String),
+    /// Any other error that a restart cannot fix.
     Fatal(String),
 }
 
@@ -100,16 +107,28 @@ impl Hooks {
 pub enum Outcome {
     Restart,
     AuthRejected,
+    Config,
     Fatal,
 }
 
-/// Classify a `run_fleet` error: a rejected token stops, `capture_ended`
-/// restarts with a fresh setup, everything else is fatal for this device.
+fn is_config_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("chmod 600")
+        || lower.contains("must be private")
+        || lower.contains("allow_headless_drive")
+}
+
+/// Classify a `run_fleet` error: a rejected token stops, `capture_ended` and
+/// adb offline/stale errors restart with a fresh setup, config/policy errors
+/// stop with `Config`, everything else is fatal for this device.
 pub fn classify_error(err: &str) -> Outcome {
     if err.starts_with(AUTH_REJECTED) {
         Outcome::AuthRejected
-    } else if is_fatal(err) {
+    } else if is_fatal(err) || err.starts_with(ADB_OFFLINE) || err.starts_with("capture_stale") {
         Outcome::Restart
+    } else if is_config_error(err) {
+        Outcome::Config
     } else {
         Outcome::Fatal
     }
@@ -176,15 +195,16 @@ fn run_reconnect_hook(cmd: &str) {
 
 /// Poll `adb get-state` until the device is available. Returns false when the
 /// stop flag is set first. For `host:port` serials this runs `adb connect`
-/// on each attempt.
+/// on each attempt. `last_hook` is kept by the caller across calls so the
+/// reconnect hook still runs at most once per `HOOK_EVERY` for one device.
 pub fn wait_online(
     adb: &Adb,
     cfg: &DeviceConfig,
     stop: &AtomicBool,
     sleep: &dyn Fn(Duration),
+    last_hook: &mut Option<Instant>,
 ) -> bool {
     let mut attempt = 0u32;
-    let mut last_hook: Option<Instant> = None;
     let mut last_state: Option<AdbState> = None;
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -211,7 +231,7 @@ pub fn wait_online(
             && !cfg.reconnect_hook.trim().is_empty()
             && last_hook.is_none_or(|t| t.elapsed() >= HOOK_EVERY)
         {
-            last_hook = Some(Instant::now());
+            *last_hook = Some(Instant::now());
             run_reconnect_hook(&cfg.reconnect_hook);
         }
         if !sleep_interruptible(wait_delay(attempt), stop, sleep) {
@@ -226,15 +246,23 @@ pub fn supervise(job: Job, stop: Arc<AtomicBool>, hooks: &Hooks) -> StopReason {
     if let Err(e) = check_drive(&job.cfg) {
         eprintln!("android: {}: {e}", job.name);
         (hooks.shutdown)(&job.name);
-        return StopReason::Fatal(e);
+        return StopReason::Config(e);
+    }
+    if !job.cfg.token_file.as_os_str().is_empty() {
+        if let Err(e) = runner::read_token(&job.cfg.token_file) {
+            eprintln!("android: {}: {e}", job.name);
+            (hooks.shutdown)(&job.name);
+            return StopReason::Config(e);
+        }
     }
     let adb = (hooks.make_adb)(&job.cfg.serial, &job.android);
+    let mut last_hook: Option<Instant> = None;
     loop {
         if stop.load(Ordering::SeqCst) {
             (hooks.shutdown)(&job.name);
             return StopReason::Stopped;
         }
-        if !wait_online(&adb, &job.cfg, &stop, &hooks.sleep) {
+        if !wait_online(&adb, &job.cfg, &stop, &hooks.sleep, &mut last_hook) {
             (hooks.shutdown)(&job.name);
             return StopReason::Stopped;
         }
@@ -259,7 +287,11 @@ pub fn supervise(job: Job, stop: Arc<AtomicBool>, hooks: &Hooks) -> StopReason {
             cfg: job.cfg.clone(),
             adb: adb.clone(),
             binding: stand_in_binding(&job.cfg.serial, &boot_id),
-            shared: std::sync::Mutex::new(Shared { size, ..Shared::default() }),
+            shared: std::sync::Mutex::new(Shared {
+                size,
+                boot_id_now: Some(boot_id.clone()),
+                ..Shared::default()
+            }),
             boot_id,
         });
         set_current(dev.clone());
@@ -280,6 +312,11 @@ pub fn supervise(job: Job, stop: Arc<AtomicBool>, hooks: &Hooks) -> StopReason {
                 Outcome::Restart => {
                     eprintln!("android: {}: {e}; restarting", job.name);
                     (hooks.shutdown)(&job.name);
+                }
+                Outcome::Config => {
+                    eprintln!("android: {}: {e}", job.name);
+                    (hooks.shutdown)(&job.name);
+                    return StopReason::Config(e);
                 }
                 Outcome::Fatal => {
                     eprintln!("android: {}: {e}", job.name);
@@ -322,12 +359,22 @@ mod tests {
     }
 
     #[test]
-    fn errors_classify_as_auth_restart_or_fatal() {
+    fn errors_classify_as_auth_restart_config_or_fatal() {
         assert_eq!(classify_error(AUTH_REJECTED), Outcome::AuthRejected);
         assert_eq!(classify_error("capture_ended: device rebooted"), Outcome::Restart);
         assert_eq!(classify_error("capture_ended: adb device gone (s)"), Outcome::Restart);
-        assert_eq!(classify_error("bad token file"), Outcome::Fatal);
-        assert_eq!(classify_error("capture_stale: adb offline"), Outcome::Fatal);
+        assert_eq!(classify_error("capture_stale: adb offline"), Outcome::Restart);
+        assert_eq!(classify_error(&format!("{ADB_OFFLINE}: adb timed out")), Outcome::Restart);
+        assert_eq!(classify_error("bad token file"), Outcome::Config);
+        assert_eq!(
+            classify_error("/tmp/fleet-token-tab must be private: chmod 600 it (it is 644)"),
+            Outcome::Config
+        );
+        assert_eq!(
+            classify_error("drive mode from the headless fleet client needs allow_headless_drive"),
+            Outcome::Config
+        );
+        assert_eq!(classify_error("device backend exploded"), Outcome::Fatal);
     }
 
     #[test]
@@ -347,7 +394,8 @@ mod tests {
         let mut j = job();
         j.cfg.serial = "100.68.242.35:5555".into();
         let stop = AtomicBool::new(false);
-        assert!(wait_online(&adb, &j.cfg, &stop, &|_| {}));
+        let mut last_hook = None;
+        assert!(wait_online(&adb, &j.cfg, &stop, &|_| {}, &mut last_hook));
         let calls = fake.calls();
         assert!(calls.iter().any(|c| c.contains(&"connect".to_string())));
     }
@@ -405,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_error_stops_that_device_for_good() {
+    fn a_policy_error_stops_that_device_for_good_as_config() {
         let fake = online_fake();
         let runs = Arc::new(std::sync::Mutex::new(0usize));
         let runs_c = runs.clone();
@@ -420,8 +468,108 @@ mod tests {
         .with_sleep(|_| {})
         .with_adb(move |serial, _| Adb::with_runner(serial, fake.clone()));
         let reason = supervise(job(), stop, &hooks);
-        assert!(matches!(reason, StopReason::Fatal(_)));
+        assert!(matches!(reason, StopReason::Config(_)), "{reason:?}");
         assert_eq!(*runs.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn an_adb_offline_setup_error_restarts_with_a_fresh_setup() {
+        let fake = online_fake();
+        let runs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let shutdowns = Arc::new(std::sync::Mutex::new(0usize));
+        let stop = Arc::new(AtomicBool::new(false));
+        let runs_c = runs.clone();
+        let stop_c = stop.clone();
+        let shutdown_c = shutdowns.clone();
+        let hooks = Hooks::new(
+            move |dev, _args| {
+                runs_c.lock().unwrap().push(dev.binding.pid.to_string());
+                if runs_c.lock().unwrap().len() == 1 {
+                    Err(format!("{ADB_OFFLINE}: adb timed out during setup"))
+                } else {
+                    stop_c.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            move |_| *shutdown_c.lock().unwrap() += 1,
+        )
+        .with_sleep(|_| {})
+        .with_adb(move |serial, _| Adb::with_runner(serial, fake.clone()));
+        let reason = supervise(job(), stop, &hooks);
+        assert_eq!(reason, StopReason::Stopped);
+        assert_eq!(runs.lock().unwrap().len(), 2);
+        assert_eq!(*shutdowns.lock().unwrap(), 2, "one restart cleanup plus the stop");
+    }
+
+    #[test]
+    fn a_missing_token_file_stops_before_adb_as_config() {
+        let fake = online_fake();
+        let mut j = job();
+        j.cfg.token_file = std::env::temp_dir()
+            .join(format!("freefall-android-no-token-{}", std::process::id()));
+        let calls = fake.clone();
+        let runs = Arc::new(AtomicBool::new(false));
+        let runs_c = runs.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let hooks = Hooks::new(
+            move |_, _| {
+                runs_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| {},
+        )
+        .with_sleep(|_| {})
+        .with_adb(move |serial, _| Adb::with_runner(serial, fake.clone()));
+        let reason = supervise(j, stop, &hooks);
+        assert!(matches!(reason, StopReason::Config(_)), "{reason:?}");
+        assert!(!runs.load(Ordering::SeqCst));
+        assert!(calls.calls().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_hook_limit_survives_two_wait_online_calls() {
+        let marker = std::env::temp_dir().join(format!(
+            "freefall-android-hook-across-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let mut j = job();
+        j.cfg.serial = "serial".into();
+        j.cfg.reconnect_hook = format!("echo ran >> {}", marker.display());
+        let mut last_hook = None;
+        let offline = Arc::new(FakeAdb::new().on("get-state", "offline\n"));
+        let adb = Adb::with_runner("serial", offline);
+
+        // Each wait_online ends after one offline attempt; both are in the same
+        // 5-minute window, so only the first one runs the hook.
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let stop1_c = stop1.clone();
+        assert!(!wait_online(
+            &adb,
+            &j.cfg,
+            &stop1,
+            &move |_| {
+                stop1_c.store(true, Ordering::SeqCst);
+            },
+            &mut last_hook,
+        ));
+
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let stop2_c = stop2.clone();
+        assert!(!wait_online(
+            &adb,
+            &j.cfg,
+            &stop2,
+            &move |_| {
+                stop2_c.store(true, Ordering::SeqCst);
+            },
+            &mut last_hook,
+        ));
+        let text = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert_eq!(text.lines().count(), 1, "hook ran {text:?}");
+        assert!(last_hook.is_some());
+        let _ = std::fs::remove_file(&marker);
     }
 
     #[test]

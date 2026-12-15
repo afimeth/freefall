@@ -125,11 +125,11 @@ fn ok_sessions_restart_after_the_retry_delay_until_stopped() {
 }
 
 #[test]
-fn auth_rejected_and_fatal_errors_stop_that_device_without_retry() {
-    for (err, expected_auth) in [
-        (AUTH_REJECTED.to_string(), true),
-        ("token file must be private: chmod 600".to_string(), false),
-        ("capture_stale: adb offline".to_string(), false),
+fn auth_rejected_config_and_fatal_errors_stop_that_device_without_retry() {
+    for (err, expected) in [
+        (AUTH_REJECTED.to_string(), StopReason::AuthRejected),
+        ("token file must be private: chmod 600".to_string(), StopReason::Config(String::new())),
+        ("some other fatal error".to_string(), StopReason::Fatal(String::new())),
     ] {
         let fake = online_fake();
         let runs = Arc::new(AtomicUsize::new(0));
@@ -152,12 +152,44 @@ fn auth_rejected_and_fatal_errors_stop_that_device_without_retry() {
         let reason = supervise(job("tab", "100.68.242.35:5555"), stop, &hooks);
         assert_eq!(runs.load(Ordering::SeqCst), 1, "{err}");
         assert_eq!(shutdowns.load(Ordering::SeqCst), 1, "{err}");
-        if expected_auth {
-            assert_eq!(reason, StopReason::AuthRejected);
-        } else {
-            assert!(matches!(reason, StopReason::Fatal(_)), "{reason:?}");
+        match expected {
+            StopReason::AuthRejected => assert_eq!(reason, StopReason::AuthRejected, "{err}"),
+            StopReason::Config(_) => assert!(matches!(reason, StopReason::Config(_)), "{reason:?}"),
+            StopReason::Fatal(_) => assert!(matches!(reason, StopReason::Fatal(_)), "{reason:?}"),
+            _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn adb_offline_setup_errors_restart_the_device() {
+    let fake = online_fake();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let runs_c = runs.clone();
+    let stop_c = stop.clone();
+    let shutdown_c = shutdowns.clone();
+    let hooks = Hooks::new(
+        move |_, _| {
+            let n = runs_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err("adb_offline: adb timed out".into())
+            } else {
+                stop_c.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        },
+        move |_| {
+            shutdown_c.fetch_add(1, Ordering::SeqCst);
+        },
+    )
+    .with_sleep(|_| {})
+    .with_adb(move |serial, _| Adb::with_runner(serial, fake.clone()));
+    let reason = supervise(job("tab", "100.68.242.35:5555"), stop, &hooks);
+    assert_eq!(reason, StopReason::Stopped);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -165,8 +197,9 @@ fn error_classification_matches_the_supervisor_rules() {
     assert_eq!(classify_error(AUTH_REJECTED), Outcome::AuthRejected);
     assert_eq!(classify_error("capture_ended: device rebooted"), Outcome::Restart);
     assert_eq!(classify_error("capture_ended: adb device gone (serial)"), Outcome::Restart);
-    assert_eq!(classify_error("bad token file"), Outcome::Fatal);
-    assert_eq!(classify_error("capture_stale: adb offline"), Outcome::Fatal);
+    assert_eq!(classify_error("bad token file"), Outcome::Config);
+    assert_eq!(classify_error("capture_stale: adb offline"), Outcome::Restart);
+    assert_eq!(classify_error("adb_offline: timed out"), Outcome::Restart);
 }
 
 #[test]
@@ -200,8 +233,15 @@ fn wait_online_connects_tcp_serials_and_records_backoff() {
     let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
     let sleeps_c = sleeps.clone();
     let stop = AtomicBool::new(false);
+    let mut last_hook = None;
     let j = job("tab", "100.68.242.35:5555");
-    assert!(wait_online(&adb, &j.cfg, &stop, &move |d| sleeps_c.lock().unwrap().push(d)));
+    assert!(wait_online(
+        &adb,
+        &j.cfg,
+        &stop,
+        &move |d| sleeps_c.lock().unwrap().push(d),
+        &mut last_hook
+    ));
     let sleeps = sleeps.lock().unwrap().clone();
     let total: Duration = sleeps.iter().sum();
     assert_eq!(total, Duration::from_secs(2 + 4));
@@ -217,10 +257,11 @@ fn wait_online_stops_when_the_flag_is_set_during_backoff() {
     let adb = Adb::with_runner("100.68.242.35:5555", fake.clone());
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
+    let mut last_hook = None;
     let j = job("tab", "100.68.242.35:5555");
     assert!(!wait_online(&adb, &j.cfg, &stop, &move |_| {
         stop_c.store(true, Ordering::SeqCst);
-    }));
+    }, &mut last_hook));
     assert_eq!(fake.calls().len(), 2, "connect and one get-state");
 }
 
@@ -237,16 +278,31 @@ fn reconnect_hook_runs_at_most_once_per_five_minutes() {
     j.cfg.reconnect_hook = format!("echo ran >> {}", marker.display());
     let sleeps = Arc::new(AtomicUsize::new(0));
     let sleeps_c = sleeps.clone();
+    let mut last_hook = None;
     assert!(!wait_online(&adb, &j.cfg, &stop, &move |_| {
         let n = sleeps_c.fetch_add(1, Ordering::SeqCst);
         if n >= 2 {
             stop_c.store(true, Ordering::SeqCst);
         }
-    }));
+    }, &mut last_hook));
     let text = std::fs::read_to_string(&marker).unwrap_or_default();
     assert_eq!(text.lines().count(), 1, "hook ran {text:?}");
     assert!(HOOK_EVERY >= Duration::from_secs(300));
+
+    // A second wait_online within the same 5-minute window does not run it again.
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let stop2_c = stop2.clone();
+    assert!(!wait_online(&adb_offline(), &j.cfg, &stop2, &move |_| {
+        stop2_c.store(true, Ordering::SeqCst);
+    }, &mut last_hook));
+    let text = std::fs::read_to_string(&marker).unwrap_or_default();
+    assert_eq!(text.lines().count(), 1, "hook ran twice {text:?}");
     let _ = std::fs::remove_file(&marker);
+}
+
+#[cfg(unix)]
+fn adb_offline() -> Adb {
+    Adb::with_runner("serial", Arc::new(FakeAdb::new().on("get-state", "offline\n")))
 }
 
 #[cfg(unix)]
@@ -296,7 +352,7 @@ fn drive_device_stops_before_adb_when_headless_drive_is_not_allowed() {
     .with_sleep(|_| {})
     .with_adb(move |serial, _| Adb::with_runner(serial, fake.clone()));
     let reason = supervise(j, stop, &hooks);
-    assert!(matches!(reason, StopReason::Fatal(ref e) if e.contains("allow_headless_drive")), "{reason:?}");
+    assert!(matches!(reason, StopReason::Config(ref e) if e.contains("allow_headless_drive")), "{reason:?}");
     assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
 }
 

@@ -25,10 +25,20 @@ def test_android_prompt_describes_touch_controls_and_the_whole_device():
     assert "press #N" in text
     assert 'type #N "text"' in text
     assert "no ctrl or cmd" in text
-    assert "android-NAME is the whole device" in text
+    assert "android-<machine> is the whole device" in text
     assert "press ctrl+l" not in text
     assert "press cmd+" not in text
     assert "Spotlight" not in text
+    for gone in (
+        "move X Y",
+        "right|middle",
+        "double X Y",
+        "hold KEY",
+        "hold mouse",
+        "or open a folder",
+        "android-NAME",
+    ):
+        assert gone not in text, gone
 
 
 def test_android_prompt_wins_over_the_brain_host_os(monkeypatch):

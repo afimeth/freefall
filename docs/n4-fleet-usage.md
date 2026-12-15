@@ -186,11 +186,15 @@ settings` routes to the Oppo and "which screen?" lists `oppo:phone`,
   device screen. If a device reboots its binding changes and the supervisor
   restarts that device's session; if adb is offline for `gone_after_s` the
   machine leaves the roster and returns when adb is back.
-- Exit codes: 0 on SIGTERM/SIGINT, 2 on a config error, 3 when every device
-  stopped on a rejected token, 1 on any other all-devices-stopped failure.
+- Exit codes: 0 on SIGTERM/SIGINT, 2 on a config/CLI error or when every device
+  stopped on a config/policy refusal, 3 when every device stopped on a rejected
+  token, 1 on any other all-devices-stopped failure.
+- The Oppo is currently on adb over USB as serial `495b5c9e` (`adb devices -l`
+  shows `CPH1931 usb:1-8`); set `serial = "495b5c9e"` in `android.toml`, or use
+  its TCP address `100.95.129.85:5555` once wireless adb is re-enabled
+  (`adb connect 100.95.129.85:5555` does not bring it up now).
 - Logs: `journalctl --user -u freefall-android -f`. Stop with
-  `systemctl --user stop freefall-android`; the client stops its scrcpy servers
-  and removes its adb forwards before exiting.
+  `systemctl --user stop freefall-android`.
 
 ## Known limits
 

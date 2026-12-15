@@ -23,7 +23,7 @@ _ANDROID_SHORTCUTS = """- This is a touch device: click X Y is a tap, drag X1 Y1
 - There are no ctrl or cmd keyboard shortcuts on this device.
 - To launch an app, write open "App Name".
 - Prefer element actions from the turn's list: press #N and type #N "text" are more reliable than guessing coordinates.
-- The target app android-NAME is the whole device, not one app: screens and other apps on the phone are all part of it."""
+- The target app android-<machine> is the whole device, not one app: screens and other apps on the phone are all part of it."""
 
 _TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
 
@@ -65,6 +65,19 @@ _LINUX_PROMPT = _TEMPLATE.format(os_name="Linux", modifier="ctrl", shortcuts=_LI
 
 _ANDROID_TEMPLATE = (
     _TEMPLATE.replace("operates a {os_name} computer", "operates an Android touch device")
+    .replace("move X Y\n", "")
+    .replace("click X Y [left|right|middle] [xN]\n", "click X Y               (tap)\n")
+    .replace("double X Y\n", "")
+    .replace("hold KEY | release KEY    (modifiers only, release what you hold)\n", "")
+    .replace(
+        "hold mouse [left|right|middle] | release mouse   "
+        "(press or release a button at the pointer; move while held drags)\n",
+        "",
+    )
+    .replace(
+        'open "App Name"           (launch or bring forward an app, or open a folder)',
+        'open "App Name"           (launch or bring forward an app)',
+    )
     .replace("press {modifier}+l", "press escape")
     .replace(", press {modifier}+shift+t", "")
 )

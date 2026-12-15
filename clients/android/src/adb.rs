@@ -32,13 +32,37 @@ impl RealRunner {
     }
 }
 
+#[cfg(unix)]
+fn kill_child_tree(child: &mut Child) {
+    // The child is its own process-group leader (process_group(0)), so killing
+    // the negative pid also kills grandchildren that still hold our pipes.
+    let pid = child.id() as i32;
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn kill_child_tree(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl AdbRunner for RealRunner {
     fn run(&self, args: &[String], timeout: Duration) -> Result<Vec<u8>, String> {
-        let mut child = Command::new(&self.bin)
-            .args(args)
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("cannot run {}: {e}", self.bin.display()))?;
         let mut stdout = child.stdout.take().ok_or("adb: no stdout pipe")?;
@@ -62,16 +86,14 @@ impl AdbRunner for RealRunner {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {
                     if started.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_child_tree(&mut child);
                         timed_out = true;
                         break None;
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_tree(&mut child);
                     let _ = out_thread.join();
                     let _ = err_thread.join();
                     return Err(format!("adb wait failed: {e}"));
@@ -101,6 +123,22 @@ impl AdbRunner for RealRunner {
             None => Err("adb did not exit".into()),
         }
     }
+}
+
+/// Quote one argument for the device's `sh` with single quotes, escaping any
+/// embedded single quote as `'\''`.
+pub fn sh_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// `adb get-state` for one serial.
@@ -389,6 +427,15 @@ mod tests {
         assert!(e.starts_with(ADB_OFFLINE), "{e}");
     }
 
+    #[test]
+    fn sh_quote_wraps_in_single_quotes_and_escapes_embedded_quotes() {
+        assert_eq!(sh_quote("plain"), "'plain'");
+        assert_eq!(sh_quote(""), "''");
+        assert_eq!(sh_quote("a b"), "'a b'");
+        assert_eq!(sh_quote("a'b"), "'a'\\''b'");
+        assert_eq!(sh_quote("$HOME; `id` & \"x\""), "'$HOME; `id` & \"x\"'");
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_real_runner_times_out_and_kills_the_child() {
@@ -399,5 +446,17 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         let out = runner.run(&["-c".into(), "printf hi".into()], Duration::from_secs(2)).unwrap();
         assert_eq!(out, b"hi");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_real_runner_kills_grandchildren_holding_the_pipes_on_timeout() {
+        let runner = RealRunner::new("/bin/sh");
+        let started = Instant::now();
+        let e = runner
+            .run(&["-c".into(), "sleep 5; true".into()], Duration::from_millis(60))
+            .unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(2), "reader threads blocked on grandchild");
     }
 }

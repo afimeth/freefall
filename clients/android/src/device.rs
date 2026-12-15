@@ -62,6 +62,9 @@ pub struct Shared {
     pub tree: Option<CachedTree>,
     /// When adb was first seen offline; `gone_after_s` counts from here.
     pub offline_since: Option<std::time::Instant>,
+    /// The boot id read most recently; `BootProbe` matches it against the
+    /// binding's boot id so a reboot is visible through the process probe.
+    pub boot_id_now: Option<String>,
 }
 
 /// A grayscale thumbnail at 1/8 scale (for fresh-capture and tree fingerprints).
@@ -230,14 +233,20 @@ pub fn clear_current() {
     CURRENT.with(|c| *c.borrow_mut() = None);
 }
 
-/// `ProcessProbe` for the stand-in binding: the device exists while its boot id
-/// still matches the one the binding was built from. Capture re-reads the boot
-/// id after each reconnect and ends the session when it changes.
+/// `ProcessProbe` for the stand-in binding: the device exists while the last
+/// boot id read (`Shared.boot_id_now`) still matches the one the binding was
+/// built from. Capture re-reads the boot id after each reconnect and records
+/// it in `Shared`; when it changes, `grab` ends the session with
+/// `capture_ended: device rebooted`.
 pub struct BootProbe(pub Arc<Device>);
 
 impl ProcessProbe for BootProbe {
     fn start_time(&self, pid: u32) -> Option<u64> {
-        (pid == self.0.binding.pid).then_some(self.0.binding.start_time)
+        if pid != self.0.binding.pid {
+            return None;
+        }
+        let matches = self.0.shared().boot_id_now.as_deref() == Some(self.0.boot_id.as_str());
+        matches.then_some(self.0.binding.start_time)
     }
 }
 
@@ -323,7 +332,10 @@ mod tests {
             cfg: DeviceConfig::default(),
             adb,
             binding: stand_in_binding(&serial, "boot"),
-            shared: Mutex::new(Shared::default()),
+            shared: Mutex::new(Shared {
+                boot_id_now: Some("boot".into()),
+                ..Shared::default()
+            }),
             boot_id: "boot".into(),
         });
         clear_current();
@@ -336,5 +348,9 @@ mod tests {
         let probe = BootProbe(dev);
         assert_eq!(probe.start_time(probe.0.binding.pid), Some(probe.0.binding.start_time));
         assert_eq!(probe.start_time(probe.0.binding.pid.wrapping_add(1)), None);
+        probe.0.shared().boot_id_now = Some("boot-2".into());
+        assert_eq!(probe.start_time(probe.0.binding.pid), None);
+        probe.0.shared().boot_id_now = None;
+        assert_eq!(probe.start_time(probe.0.binding.pid), None);
     }
 }

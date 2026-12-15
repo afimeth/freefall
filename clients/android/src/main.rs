@@ -1,9 +1,10 @@
 //! `freefall-android [--config PATH] [--only NAME[,NAME]] [--check]`
 //!
 //! Loads `~/.config/freefall/android.toml`, starts one supervisor thread per
-//! enabled device, installs SIGTERM/SIGINT cleanup, and exits:
-//! - 0 on SIGTERM/SIGINT (after stopping devices and cleaning up forwards);
-//! - 2 on a config/CLI error;
+//! enabled device, installs SIGTERM/SIGINT handling, and exits:
+//! - 0 on SIGTERM/SIGINT;
+//! - 2 on a config/CLI error, or when every device stopped on a
+//!   config/policy refusal (so systemd's RestartPreventExitStatus applies);
 //! - 3 when every device stopped because the brain rejected its token;
 //! - 1 for any other all-devices-stopped failure.
 
@@ -22,6 +23,9 @@ const USAGE: &str =
     "usage: freefall-android [--config PATH] [--only NAME[,NAME]] [--check]";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// `--check` timeout for one screencap; a slow tablet takes about 5 s.
+const CHECK_SCREENCAP_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg(unix)]
 extern "C" fn on_signal(_sig: libc::c_int) {
@@ -156,7 +160,7 @@ fn run_check(config: &Config, selected: &[(&str, &DeviceConfig)]) -> i32 {
         let state = adb.state();
         let (shot, ok) = if state == AdbState::Device {
             let started = Instant::now();
-            match adb.exec_out("screencap -p", Duration::from_secs(6)) {
+            match adb.exec_out("screencap -p", CHECK_SCREENCAP_TIMEOUT) {
                 Ok(bytes) if is_png(&bytes) => (
                     format!("ok ({} bytes, {:.1}s)", bytes.len(), started.elapsed().as_secs_f64()),
                     true,
@@ -188,6 +192,8 @@ fn default_hooks(android: AndroidConfig) -> Hooks {
         freefall_client_core::fleet::run_fleet(CLIENT_NAME, args, setup)
     };
     let shutdown = |name: &str| {
+        // TODO(package B): call scrcpy::stop(dev) for this device (close its
+        // control socket, kill the adb shell child, remove its adb forward).
         eprintln!("android: {name}: stopped");
     };
     Hooks::new(run, shutdown)
@@ -202,6 +208,9 @@ fn exit_code(results: &[StopReason], signalled: bool) -> i32 {
     if !results.is_empty() && results.iter().all(|r| *r == StopReason::AuthRejected) {
         return 3;
     }
+    if !results.is_empty() && results.iter().all(|r| matches!(r, StopReason::Config(_))) {
+        return 2;
+    }
     if !results.is_empty() && results.iter().all(|r| *r == StopReason::Stopped) {
         return 0;
     }
@@ -210,8 +219,11 @@ fn exit_code(results: &[StopReason], signalled: bool) -> i32 {
 
 /// Signal cleanup runs even when a device thread is blocked inside a fleet
 /// session: the supervisor threads get a short grace period to run their own
-/// shutdown hooks, then the process exits 0 after the shared cleanup.
+/// shutdown hooks, then the process exits 0.
 fn cleanup_after_signal() {
+    // TODO(package B): call scrcpy::stop_all() and remove every adb forward
+    // this process created, so SIGTERM/SIGINT tears the servers down even when
+    // a device thread is blocked in run_fleet and never reaches its own hook.
     eprintln!("android: signal received; stopping devices");
 }
 
@@ -247,8 +259,8 @@ fn run_supervisor(config: &Config, selected: &[(&str, &DeviceConfig)]) -> i32 {
     loop {
         if STOP_REQUESTED.load(Ordering::SeqCst) {
             stop.store(true, Ordering::SeqCst);
-            // Give supervisors a moment to finish their in-loop cleanup, then
-            // run the shared cleanup even if a thread is blocked in run_fleet.
+            // Give supervisors a moment to finish their in-loop shutdown hooks,
+            // then exit even if a thread is blocked in run_fleet.
             let grace = Instant::now() + Duration::from_millis(700);
             while Instant::now() < grace {
                 match rx.recv_timeout(Duration::from_millis(50)) {
@@ -312,11 +324,19 @@ mod tests {
     #[test]
     fn exit_codes_follow_the_supervisor_policy() {
         use StopReason::*;
+        assert_eq!(exit_code(&[Config("x".into()), Config("y".into())], false), 2);
+        assert_eq!(exit_code(&[Config("x".into()), AuthRejected], false), 1);
+        assert_eq!(exit_code(&[Config("x".into()), Fatal("other".into())], false), 1);
         assert_eq!(exit_code(&[AuthRejected, AuthRejected], true), 0);
         assert_eq!(exit_code(&[AuthRejected, AuthRejected], false), 3);
         assert_eq!(exit_code(&[AuthRejected, Fatal("policy".into())], false), 1);
         assert_eq!(exit_code(&[Stopped], false), 0);
         assert_eq!(exit_code(&[], false), 1);
+    }
+
+    #[test]
+    fn check_screencap_timeout_has_room_for_a_slow_device() {
+        assert!(CHECK_SCREENCAP_TIMEOUT >= Duration::from_secs(15));
     }
 
     #[test]
