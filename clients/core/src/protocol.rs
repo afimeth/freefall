@@ -25,6 +25,7 @@ pub mod ev {
     pub const LIVE_STOP: &str = "live.stop";
     pub const AX_RESULT: &str = "ax.result";
     pub const AX_ELEMENTS: &str = "ax.elements";
+    pub const FLEET_CHOICE: &str = "fleet.choice";
     // brain -> client
     pub const SESSION_CREATED: &str = "session.created";
     pub const LABEL_UPDATED: &str = "computer.label.updated";
@@ -41,21 +42,43 @@ pub mod ev {
     pub const LIVE_TRANSCRIPT: &str = "live.transcript";
     pub const LIVE_ACTIVITY: &str = "live.activity";
     pub const AX_QUERY: &str = "ax.query";
+    pub const FLEET_ROSTER: &str = "fleet.roster";
+    pub const FLEET_ASK: &str = "fleet.ask";
+    pub const FLEET_FOCUS: &str = "fleet.focus";
+    pub const FLEET_ROUTED: &str = "fleet.routed";
 }
 
-pub const CLIENT_TO_BRAIN: [&str; 15] = [
+pub const CLIENT_TO_BRAIN: [&str; 16] = [
     ev::SESSION_CREATE, ev::INPUT_TEXT_APPEND, ev::INPUT_AUDIO_END, ev::COMMAND_RESULTS, ev::INPUT_NACK,
     ev::TASK_ACTIVATE, ev::TASK_DISMISS, ev::TASK_FINISH, ev::CONFIRM_REPLY, ev::CLIENT_STATE, ev::FRAME_META,
-    ev::LIVE_START, ev::LIVE_STOP, ev::AX_RESULT, ev::AX_ELEMENTS,
+    ev::LIVE_START, ev::LIVE_STOP, ev::AX_RESULT, ev::AX_ELEMENTS, ev::FLEET_CHOICE,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 15] = [
+pub const BRAIN_TO_CLIENT: [&str; 19] = [
     ev::SESSION_CREATED, ev::LABEL_UPDATED, ev::COMMANDS, ev::SAFETY_STARTED, ev::SAFETY_FINISHED,
     ev::CONFIRM_REQUEST, ev::INK_DRAW, ev::SAY, ev::TASK_UPDATED, ev::CLOCK_REPORT, ev::ERROR, ev::LIVE_STATE,
-    ev::LIVE_TRANSCRIPT, ev::LIVE_ACTIVITY, ev::AX_QUERY,
+    ev::LIVE_TRANSCRIPT, ev::LIVE_ACTIVITY, ev::AX_QUERY, ev::FLEET_ROSTER, ev::FLEET_ASK, ev::FLEET_FOCUS,
+    ev::FLEET_ROUTED,
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
 pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// Announced only by a client that joins a fleet (`SessionCreate::fleet`).
+pub const FLEET_CAPABILITY: &str = "fleet";
+/// Fleet error codes the brain sends in `error.code`.
+pub const FLEET_ERRORS: [&str; 5] =
+    ["fleet_unknown_machine", "fleet_busy", "fleet_no_screen", "fleet_ask_timeout", "fleet_target_left"];
+/// Upgrade headers a fleet client sends.
+pub const AUTH_HEADER: &str = "Authorization";
+pub const MACHINE_HEADER: &str = "X-Freefall-Machine";
+
+/// `^[a-z0-9][a-z0-9-]{0,31}$`, the fleet machine name rule.
+pub fn valid_machine(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -123,6 +146,32 @@ pub struct SessionCreate {
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet: Option<FleetCreate>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FleetScreenName {
+    pub display: u32,
+    pub name: String,
+}
+
+/// `session.create.fleet`: this client is one machine of a fleet.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FleetCreate {
+    pub v: u32,
+    pub machine: String,
+    pub screens: Vec<FleetScreenName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<bool>,
+}
+
+/// A UI answer to `fleet.ask`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FleetChoice {
+    pub ask_id: String,
+    pub machine: String,
+    pub display: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -256,6 +305,9 @@ pub struct LabelUpdated {
     pub label: String,
     #[serde(default)]
     pub detail: Option<String>,
+    /// Fleet: the machine a relayed copy comes from.
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -305,12 +357,16 @@ pub struct ConfirmRequest {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Say {
     pub text: String,
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ErrorEvent {
     pub code: String,
     pub message: String,
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -325,6 +381,52 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    #[serde(default)]
+    pub machine: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FleetScreen {
+    pub machine: String,
+    pub display: u32,
+    pub name: String,
+    pub width_pt: f64,
+    pub height_pt: f64,
+    #[serde(default)]
+    pub target_app: Option<String>,
+    pub busy: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FleetRoster {
+    pub v: u32,
+    #[serde(rename = "self")]
+    pub self_machine: String,
+    pub screens: Vec<FleetScreen>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FleetAsk {
+    pub v: u32,
+    pub ask_id: String,
+    pub question: String,
+    pub options: Vec<FleetScreen>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct FleetFocus {
+    pub v: u32,
+    pub display: u32,
+    pub active: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FleetRouted {
+    pub v: u32,
+    pub task_id: Value,
+    pub machine: String,
+    pub display: u32,
+    pub text: String,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
@@ -338,6 +440,10 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    FleetRoster(FleetRoster),
+    FleetAsk(FleetAsk),
+    FleetFocus(FleetFocus),
+    FleetRouted(FleetRouted),
     Other(String),
 }
 
@@ -356,6 +462,10 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::FLEET_ROSTER => BrainEvent::FleetRoster(data(&env)?),
+            ev::FLEET_ASK => BrainEvent::FleetAsk(data(&env)?),
+            ev::FLEET_FOCUS => BrainEvent::FleetFocus(data(&env)?),
+            ev::FLEET_ROUTED => BrainEvent::FleetRouted(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -379,6 +489,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn machine_names() {
+        for ok in ["monster", "msi", "a", "b-2", "0x"] {
+            assert!(valid_machine(ok), "{ok}");
+        }
+        for bad in ["", "Monster", "-a", "a_b", "a b", &"a".repeat(33), "ş"] {
+            assert!(!valid_machine(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn modes_use_wire_names() {
         assert_eq!(serde_json::to_string(&Mode::DryRun).unwrap(), "\"dry-run\"");
         assert_eq!(Mode::parse("drive"), Some(Mode::Drive));
@@ -398,6 +518,8 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(BrainEvent::parse(r#"{"type":"nope","data":{}}"#).is_err());
+        let focus = r#"{"type":"fleet.focus","data":{"v":1,"display":2,"active":true}}"#;
+        assert_eq!(BrainEvent::parse(focus).unwrap(), BrainEvent::FleetFocus(FleetFocus { v: 1, display: 2, active: true }));
         assert_eq!(
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())

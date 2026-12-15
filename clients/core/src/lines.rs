@@ -6,6 +6,7 @@
 //! drag X1 Y1 X2 Y2    scroll X Y DX DY                       type "text"
 //! press KEY[+KEY]     hold KEY | release KEY                 wait MS
 //! press #N            type #N "text"                         focus #N
+//! open "App"         (launch or bring forward an installed app: [`parse_open`])
 //! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
 //! ```
 
@@ -37,6 +38,30 @@ pub enum Line {
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
+pub const MAX_OPEN_CHARS: usize = 256;
+
+/// `open "App"`: Some(Ok(name)) for a well-formed open line, Some(Err) for a
+/// malformed one, None for any other verb. Kept apart from [`Line`] so event
+/// planning (`plan.rs`) is untouched: an open line is never planned as input
+/// events, the session hands the name to the client's launcher.
+pub fn parse_open(line: &str) -> Option<Result<String, String>> {
+    let line = line.trim();
+    let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    if verb != "open" {
+        return None;
+    }
+    Some((|| {
+        let (name, tail) = unquote(rest)?;
+        if !tail.trim().is_empty() {
+            return Err("text after the closing quote".to_string());
+        }
+        let name = name.trim().to_string();
+        if name.is_empty() || name.chars().count() > MAX_OPEN_CHARS || name.chars().any(char::is_control) {
+            return Err("bad app name".to_string());
+        }
+        Ok(name)
+    })())
+}
 
 impl Line {
     pub fn is_element(&self) -> bool {
@@ -203,6 +228,12 @@ mod tests {
         assert_eq!(parse("focus #9").unwrap(), Line::FocusElement { n: 9 });
         assert_eq!(parse(r#"say "This is a dry run.""#).unwrap(), Line::NoInput { verb: "say".into() });
         assert_eq!(parse("drag 1 2 3 4").unwrap().point(), Some((1, 2)));
+        assert_eq!(parse_open(r#"open "Kate""#), Some(Ok("Kate".into())));
+        assert_eq!(parse_open(r#"  open " System Settings ""#), Some(Ok("System Settings".into())));
+        assert_eq!(parse_open("click 1 2"), None);
+        for bad in ["open Kate", r#"open """#, "open \"a\nb\"", r#"open "Kate" now"#, "open"] {
+            assert!(matches!(parse_open(bad), Some(Err(_))), "{bad}");
+        }
     }
 
     #[test]

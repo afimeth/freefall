@@ -48,6 +48,7 @@ fn same_events_media_header_and_modes() {
     let s = spec();
     let c2b: BTreeSet<String> = CLIENT_TO_BRAIN.iter().map(|e| e.to_string()).collect();
     let b2c: BTreeSet<String> = BRAIN_TO_CLIENT.iter().map(|e| e.to_string()).collect();
+    assert_eq!((c2b.len(), b2c.len()), (16, 19), "the fleet events grew both arrays");
     assert_eq!(c2b, events(&s, "client-to-brain"));
     assert_eq!(b2c, events(&s, "brain-to-client"));
     assert_eq!(s["x-media"]["header_bytes"], json!(HEADER_BYTES));
@@ -59,9 +60,14 @@ fn same_events_media_header_and_modes() {
     }
     assert!(spec_modes.contains(&json!("guide")));
     assert_eq!(s["x-endpoint"]["default_url"], json!(DEFAULT_BRAIN_URL));
-    for cap in CAPABILITIES {
+    for cap in CAPABILITIES.iter().chain([&FLEET_CAPABILITY]) {
         assert!(s["x-capabilities"].as_array().unwrap().contains(&json!(cap)));
     }
+    assert_eq!(s["x-fleet-errors"], json!(FLEET_ERRORS));
+    assert_eq!(s["x-endpoint"]["fleet_headers"].as_object().unwrap().keys().cloned().collect::<BTreeSet<_>>(),
+               [AUTH_HEADER.to_string(), MACHINE_HEADER.to_string()].into_iter().collect());
+    let pattern = s["$defs"]["FleetMachine"]["pattern"].as_str().unwrap();
+    assert_eq!(pattern, "^[a-z0-9][a-z0-9-]{0,31}$", "valid_machine mirrors this pattern");
 }
 
 #[test]
@@ -78,7 +84,16 @@ fn client_payloads_fit_the_spec() {
         target_app: Some("FixtureApp".into()),
         capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
         drive_consent: None,
+        fleet: Some(FleetCreate {
+            v: 1,
+            machine: "monster".into(),
+            screens: vec![FleetScreenName { display: 1, name: "DP-1".into() }],
+            requests: Some(false),
+        }),
     });
+    keys_fit(&s, "FleetJoin", &FleetCreate { v: 1, machine: "monster".into(), screens: vec![], requests: None });
+    keys_fit(&s, "FleetScreenName", &FleetScreenName { display: 1, name: "DP-1".into() });
+    keys_fit(&s, "FleetChoice", &FleetChoice { ask_id: "ask_1".into(), machine: "msi".into(), display: 1 });
     keys_fit(&s, "FrameMeta", &FrameMeta { seq: 1, width: 2, height: 3, display: 1, scale: 1.0, changed_rect: Some(vec![]), region: Some([0.0; 4]), windows: Some(1) });
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });
     keys_fit(&s, "CommandResult", &CommandResult { cmd_id: "c".into(), ok: false, at: 1.0, error: Some("stale_target".into()), observed: Some(json!({})) });
@@ -111,5 +126,27 @@ fn every_brain_example_parses() {
             }
         }
     }
-    assert!(parsed >= 15);
+    assert!(parsed >= 19);
+}
+
+#[test]
+fn fleet_examples_decode_into_the_fleet_types() {
+    let s = spec();
+    let parse = |kind: &str, def: &str, i: usize| {
+        let env = json!({"type": kind, "id": "e", "session": "s", "ts": 1.0, "data": s["$defs"][def]["examples"][i]});
+        BrainEvent::parse(&env.to_string()).unwrap()
+    };
+    match parse("fleet.roster", "FleetRoster", 0) {
+        BrainEvent::FleetRoster(r) => {
+            assert_eq!(r.self_machine, "msi");
+            assert_eq!((r.screens.len(), r.screens[0].machine.as_str(), r.screens[1].busy), (2, "monster", true));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(parse("fleet.ask", "FleetAsk", 0), BrainEvent::FleetAsk(a) if a.options.len() == 2));
+    assert!(matches!(parse("fleet.focus", "FleetFocus", 1), BrainEvent::FleetFocus(f) if !f.active));
+    assert!(matches!(parse("fleet.routed", "FleetRouted", 0), BrainEvent::FleetRouted(r) if r.machine == "monster"));
+    assert!(matches!(parse("say", "Say", 1), BrainEvent::Say(x) if x.machine.as_deref() == Some("monster")));
+    assert!(matches!(parse("error", "Error", 1), BrainEvent::Error(e) if e.code == "fleet_target_left"));
+    assert!(matches!(parse("task.updated", "TaskUpdated", 1), BrainEvent::TaskUpdated(t) if t.machine.is_some()));
 }
