@@ -303,9 +303,11 @@ impl Shared {
     }
 
     pub(crate) fn insert_focused(&self, target: TargetBinding, text: &str) -> Result<&'static str, String> {
-        self.app(target)?;
+        let app = self.app(target)?;
         let focused = self.focused(target).filter(|(_, raw)| raw.editable || raw.protected());
-        let remembered = self.bg_field.borrow().clone().and_then(|o| {
+        // Only a field of the target's own application (same bus name): never
+        // one remembered from an app that is no longer the target.
+        let remembered = self.bg_field.borrow().clone().filter(|o| o.name == app.name).and_then(|o| {
             let raw = DbusSource { conn: &self.conn, root: o.clone() }.node(&o)?;
             (raw.editable || raw.protected()).then_some((o, raw))
         });
