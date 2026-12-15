@@ -65,6 +65,9 @@ class BrainConfig:
     # here with feedback to use `open "App"`, and the rest of that turn is
     # skipped: its typing would land in the target app instead.
     background: bool = False
+    # The client's OS for the planner prompt ("linux", "windows", "mac"; ""
+    # = the brain host's), from session.create `client`.
+    client_os: str = ""
 
 
 # Shortcuts the system handles, not the app in front (macOS names).
@@ -554,7 +557,7 @@ class Brain:
         images = list(frames) + self.extra_images
         self.extra_images = []
         prompt = system_prompt(self.space, pointer=self.pointer is not None and not self.cfg.guide, elements=bool(table),
-                               guide=self.cfg.guide)
+                               guide=self.cfg.guide, os=self.cfg.client_os)
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "

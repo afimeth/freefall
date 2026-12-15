@@ -13,6 +13,11 @@ _WINDOWS_SHORTCUTS = """- To launch or switch to an app, write open "App Name".
 - Use ctrl+c and ctrl+v for the clipboard. Delete removes the next character, backspace the previous one.
 - Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands."""
 
+_LINUX_SHORTCUTS = """- To launch or switch to an app, write open "App Name" (it works in every mode); never open the launcher menu (meta) or alt+tab for that.
+- Prefer keyboard shortcuts: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, ctrl+s saves.
+- Use ctrl+c and ctrl+v for the clipboard. Delete removes the next character, backspace the previous one.
+- Use app menus by keyboard: press the item's shortcut (ctrl+o, ctrl+s, ctrl+q). Never use destructive shell commands."""
+
 _TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
@@ -49,10 +54,25 @@ How to work:
 
 _MAC_PROMPT = _TEMPLATE.format(os_name="macOS", modifier="cmd", shortcuts=_MAC_SHORTCUTS)
 _WINDOWS_PROMPT = _TEMPLATE.format(os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS)
+_LINUX_PROMPT = _TEMPLATE.format(os_name="Linux", modifier="ctrl", shortcuts=_LINUX_SHORTCUTS)
 
 
-def _platform_prompt() -> str:
-    return _WINDOWS_PROMPT if sys.platform == "win32" else _MAC_PROMPT
+def client_os(client: object) -> str:
+    """The OS a session.create `client` name runs on: "linux", "windows",
+    "mac", or "" when unknown (the brain host's OS is used then)."""
+    name = client.lower() if isinstance(client, str) else ""
+    if name.startswith("freefall-linux"):
+        return "linux"
+    if name.startswith("freefall-windows"):
+        return "windows"
+    if name.startswith("freefall.app"):
+        return "mac"
+    return ""
+
+
+def _platform_prompt(os: str = "") -> str:
+    os = os or ("windows" if sys.platform == "win32" else "linux" if sys.platform.startswith("linux") else "mac")
+    return {"windows": _WINDOWS_PROMPT, "linux": _LINUX_PROMPT}.get(os, _MAC_PROMPT)
 
 
 SYSTEM_PROMPT = _platform_prompt()
@@ -104,15 +124,17 @@ point #N "label"          (point at element #N; exact, use it whenever the eleme
 """
 
 
-def system_prompt(space: str = "pixels", *, pointer: bool = False, elements: bool = False, guide: bool = False) -> str:
+def system_prompt(space: str = "pixels", *, pointer: bool = False, elements: bool = False, guide: bool = False,
+                  os: str = "") -> str:
     """The planner prompt in the coordinate space the model writes.
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
     elements: add the element commands (only when this turn has a table).
     guide: the teaching prompt (Guide mode): say, point and ink only.
+    os: the client's OS (client_os); "" = the brain host's.
     """
-    prompt = GUIDE_PROMPT if guide else _platform_prompt()
+    prompt = GUIDE_PROMPT if guide else _platform_prompt(os)
     if space == "norm1000":
         prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
         if guide:
