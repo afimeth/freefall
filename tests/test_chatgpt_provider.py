@@ -4,6 +4,7 @@ Never runs the real Codex CLI or a model. Unit tests use an in-memory
 transport; integration tests start tests/codex_stub.py as the "Codex CLI" (a
 real child process speaking the app-server protocol over stdio).
 """
+
 import asyncio
 import json
 import os
@@ -30,6 +31,18 @@ from freefall.types import Frame
 STUB = Path(__file__).with_name("codex_stub.py")
 MSGS = [Message("system", "SYSTEM PROMPT"), Message("user", "Task: open a new Safari tab")]
 FRAME = Frame(b"\xff\xd8jpeg", 64, 40, 0.0)
+# Trusting a Codex rests on POSIX owners and mode bits; on Windows none is
+# trusted (test_doctor_without_posix_ownership_checks), and the stub runs by shebang.
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="no Codex is trusted on Windows yet")
+
+
+@pytest.fixture(autouse=True)
+def _ignore_real_codex_install(monkeypatch):
+    """Tests pass a fake home. Keep the real system install folders (such as
+    /opt/homebrew/bin) out of the search, or a machine that has Codex
+    installed finds it and tests that expect "not found" fail."""
+    real = chatgpt._candidate_dirs
+    monkeypatch.setattr(chatgpt, "_candidate_dirs", lambda home: [d for d in real(home) if d.startswith(str(home))])
 
 
 @pytest.fixture
@@ -37,6 +50,8 @@ def codex(tmp_path, monkeypatch):
     """A `codex` executable that is the stub, plus its JSONL log. Freefall gives
     Codex a trimmed environment, so the stub's settings travel in a file the
     wrapper loads, not in environment variables."""
+    if sys.platform == "win32":
+        pytest.skip("no Codex is trusted on Windows yet")
     exe = tmp_path / "bin" / "codex"
     exe.parent.mkdir()
     settings = tmp_path / "stub-settings.json"
@@ -44,7 +59,9 @@ def codex(tmp_path, monkeypatch):
     exe.write_text(
         f"#!{sys.executable}\nimport json, os, runpy\n"
         f"os.environ.update(json.load(open({str(settings)!r}, encoding='utf-8')))\n"
-        f"runpy.run_path({str(STUB)!r}, run_name='__main__')\n", encoding="utf-8")
+        f"runpy.run_path({str(STUB)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
     exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
 
     def mode(value):
@@ -84,6 +101,7 @@ def make_exe(path: Path, mode=0o755) -> Path:
     return path
 
 
+@posix_only
 def test_find_codex_uses_trusted_folders_and_never_installs(tmp_path):
     home = tmp_path / "home"
     exe = make_exe(home / ".local/bin/codex")
@@ -96,6 +114,34 @@ def test_find_codex_uses_trusted_folders_and_never_installs(tmp_path):
     assert chatgpt.find_codex(None, env={"FREEFALL_CODEX_BIN": str(exe)}, home=tmp_path / "x") == str(exe)
 
 
+def unexpected_status(_):
+    pytest.fail("doctor must not probe Codex login status")
+
+
+def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
+    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    exe = make_exe(tmp_path / "bin/codex")
+    monkeypatch.delattr(os, "getuid", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("PATH", str(exe.parent))
+    monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
+
+    assert chatgpt.find_codex() is None
+    assert chatgpt.trusted_executable(exe) is None
+    line, fix = chatgpt_plan_check(Config(provider="fake:demo"), status=unexpected_status)
+    assert "lookup skipped" in line and "ownership" in line and "not found" not in line
+    assert fix is None
+    cfg = Config(provider="codex:", codex_bin=str(exe))
+    assert chatgpt.find_codex(cfg) is None
+    selected_line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
+    assert selected_line == line
+    assert fix and "Choose another provider" in fix and "could not find" not in fix
+    assert chatgpt_plan_check(Config(provider="chatgpt:"), status=unexpected_status) == (line, fix)
+    with pytest.raises(ProviderError, match="ownership"):
+        collect(get_provider("codex:", cfg))
+
+
+@posix_only
 def test_relative_empty_and_current_folder_path_entries_never_run(tmp_path, monkeypatch):
     """PATH=. or an empty PATH entry must not pick ./codex from wherever the brain runs."""
     work = tmp_path / "work"
@@ -120,13 +166,16 @@ def test_a_cloned_repo_config_cannot_choose_the_codex_binary(tmp_path, monkeypat
     planted = make_exe(tmp_path / "repo/tools/codex")
     monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "none.toml", config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path / "repo")
-    (tmp_path / "repo/freefall.toml").write_text(f'codex_bin = "{planted}"\ncodex_effort = "medium"\n', encoding="utf-8")
+    (tmp_path / "repo/freefall.toml").write_text(
+        f'codex_bin = {json.dumps(str(planted))}\ncodex_effort = "medium"\n', encoding="utf-8"
+    )
     cfg = config.load_config()
     assert cfg.codex_bin == "" and cfg.codex_effort == "medium"  # harmless settings still apply
     assert "codex_bin" in capsys.readouterr().err
     assert config.load_config(tmp_path / "repo/freefall.toml").codex_bin == str(planted)  # explicit --config
 
 
+@posix_only
 def test_usual_install_folders_win_over_earlier_path_folders(tmp_path):
     home = tmp_path / "home"
     installed = make_exe(home / ".local/bin/codex")
@@ -134,6 +183,7 @@ def test_usual_install_folders_win_over_earlier_path_folders(tmp_path):
     assert chatgpt.find_codex(None, env={"PATH": str(shadow.parent)}, home=home) == str(installed)
 
 
+@posix_only
 @pytest.mark.parametrize("what", ["file", "folder", "link-target"])
 def test_codex_others_can_replace_is_refused(tmp_path, what):
     nobody = tmp_path / "nobody"
@@ -170,21 +220,25 @@ def test_doctor_with_a_hostile_path_runs_nothing(tmp_path, monkeypatch):
     exe.write_text(f"#!/bin/sh\ntouch {marker}\necho Logged in using ChatGPT\n", encoding="utf-8")
     exe.chmod(0o755)
     monkeypatch.chdir(work)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path / "nobody")
+    monkeypatch.setattr(chatgpt, "_candidate_dirs", lambda home: [])  # exercise only PATH
+    expected = "lookup skipped" if chatgpt.ownership_issue() else "not found"
     for path in [".", ""]:
         monkeypatch.setenv("PATH", path)
         monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
-        line, _ = chatgpt_plan_check(Config(provider="chatgpt:"))
-        assert "not found" in line
+        line, _ = chatgpt_plan_check(Config(provider="chatgpt:"), status=unexpected_status)
+        assert expected in line
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("rc,out,expected", [
-    (0, "Logged in using ChatGPT", "chatgpt"),
-    (0, "Logged in using an API key - sk-proj-***ABCDE", "api-key"),
-    (1, "Not logged in", "signed-out"),
-    (0, "something new", "unknown"),
-])
+@pytest.mark.parametrize(
+    "rc,out,expected",
+    [
+        (0, "Logged in using ChatGPT", "chatgpt"),
+        (0, "Logged in using an API key - sk-proj-***ABCDE", "api-key"),
+        (1, "Not logged in", "signed-out"),
+        (0, "something new", "unknown"),
+    ],
+)
 def test_login_status_is_a_category_never_the_output(rc, out, expected):
     run = lambda argv: SimpleNamespace(returncode=rc, stdout=out, stderr="")  # noqa: E731
     assert chatgpt.login_status("/x/codex", run) == expected
@@ -198,7 +252,7 @@ def test_login_status_runs_only_the_cli(codex):
     assert env <= chatgpt._ENV_KEEP | {"PATH"} | {k for k in env if k.startswith("LC_")}
 
 
-def test_doctor_reports_presence_and_sign_in_without_tokens(codex, monkeypatch):
+def test_doctor_reports_presence_and_sign_in_without_tokens(codex):
     cfg = Config(provider="chatgpt:", codex_bin=codex.exe)
     line, fix = chatgpt_plan_check(cfg)
     assert "signed in with ChatGPT" in line and codex.exe in line and fix is None
@@ -208,10 +262,17 @@ def test_doctor_reports_presence_and_sign_in_without_tokens(codex, monkeypatch):
     codex.mode("signed-out")
     line, fix = chatgpt_plan_check(cfg)
     assert "not signed in" in line and "codex login" in fix
-    line, fix = chatgpt_plan_check(Config(provider="openai:gpt-6-luna"), find=lambda cfg: None)
-    assert "not found" in line and fix is None  # optional when not selected
-    line, fix = chatgpt_plan_check(Config(provider="chatgpt:"), find=lambda cfg: None)
-    assert fix and "never" not in fix and "Install it yourself" in fix
+
+
+@pytest.mark.parametrize("provider", ["fake:demo", "chatgpt:", "codex:"])
+def test_doctor_missing_cli_with_ownership_checks(monkeypatch, provider):
+    monkeypatch.setattr(chatgpt, "ownership_issue", lambda: None)
+    line, fix = chatgpt_plan_check(Config(provider=provider), find=lambda cfg: None, status=unexpected_status)
+    assert "Codex CLI not found" in line and "ownership" not in line
+    if provider == "fake:demo":
+        assert fix is None
+    else:
+        assert fix == chatgpt.INSTALL_HINT and "Install it yourself" in fix and "never" not in fix
 
 
 def test_chatgpt_needs_no_api_key_and_no_model():
@@ -232,8 +293,16 @@ def test_launch_argv_turns_off_tools_and_mcp_servers(codex):
     argv = chatgpt.launch_argv(codex.exe)
     disabled = {argv[i + 1] for i, a in enumerate(argv) if a == "--disable"}
     assert argv[:2] == [codex.exe, "app-server"]
-    assert {"shell_tool", "unified_exec", "apps", "plugins", "web_search_request", "view_image", "multi_agent",
-            "image_generation"} == disabled  # only names this Codex knows: unknown ones make it refuse to start
+    assert {
+        "shell_tool",
+        "unified_exec",
+        "apps",
+        "plugins",
+        "web_search_request",
+        "view_image",
+        "multi_agent",
+        "image_generation",
+    } == disabled  # only names this Codex knows: unknown ones make it refuse to start
     assert "fast_mode" not in disabled
     assert 'web_search="disabled"' in argv
     assert "mcp_servers.demo-server.enabled=false" in argv
@@ -291,10 +360,19 @@ def test_mcp_list_that_cannot_be_read_stops_the_launch(codex, monkeypatch, mode)
     assert not any(e.get("argv", [None])[0] == "app-server" for e in codex.entries())  # never started
 
 
-@pytest.mark.parametrize("stdout,rc", [
-    ("", 0), ("{}", 0), ('{"name": "x"}', 0), ('[{"enabled": true}]', 0), ('[{"name": 3}]', 0), ('["x"]', 0),
-    (None, 0), ("[]", 2),
-])
+@pytest.mark.parametrize(
+    "stdout,rc",
+    [
+        ("", 0),
+        ("{}", 0),
+        ('{"name": "x"}', 0),
+        ('[{"enabled": true}]', 0),
+        ('[{"name": 3}]', 0),
+        ('["x"]', 0),
+        (None, 0),
+        ("[]", 2),
+    ],
+)
 def test_mcp_names_are_all_or_nothing(stdout, rc):
     run = lambda argv: SimpleNamespace(returncode=rc, stdout=stdout, stderr="")  # noqa: E731
     assert chatgpt.mcp_server_names("/x/codex", run) is None
@@ -303,10 +381,13 @@ def test_mcp_names_are_all_or_nothing(stdout, rc):
     assert chatgpt.mcp_server_names("/x/codex", ok) == []
 
 
-@pytest.mark.parametrize("mode,match", [
-    ("mcp-still-on", "'plugin-server' is still on"),
-    ("mcp-status-unsupported", "could not confirm that Codex MCP servers are off"),
-])
+@pytest.mark.parametrize(
+    "mode,match",
+    [
+        ("mcp-still-on", "'plugin-server' is still on"),
+        ("mcp-status-unsupported", "could not confirm that Codex MCP servers are off"),
+    ],
+)
 def test_app_server_must_prove_no_mcp_server_is_on(codex, monkeypatch, mode, match):
     codex.mode(mode)
     with pytest.raises(ProviderError, match=match):
@@ -322,8 +403,16 @@ def test_codex_gets_a_trimmed_environment_and_no_api_keys(codex, monkeypatch):
     monkeypatch.setenv("PATH", f".:{codex.home}/bin:/usr/bin")
     collect(provider_for(codex))
     runs = [e for e in codex.entries() if "argv" in e]
-    kinds = {"features" if e["argv"][:1] == ["features"] else "app-server" if e["argv"][:1] == ["app-server"]
-             else "mcp" if "mcp" in e["argv"] else "other" for e in runs}
+    kinds = {
+        "features"
+        if e["argv"][:1] == ["features"]
+        else "app-server"
+        if e["argv"][:1] == ["app-server"]
+        else "mcp"
+        if "mcp" in e["argv"]
+        else "other"
+        for e in runs
+    }
     assert kinds == {"features", "mcp", "app-server"}
     for e in runs:
         assert not {"OPENAI_API_KEY", "OPENROUTER_API_KEY", "FREEFALL_APP_KEYS"} & set(e["env"]), e["argv"]
@@ -333,8 +422,12 @@ def test_codex_gets_a_trimmed_environment_and_no_api_keys(codex, monkeypatch):
 
 def test_tool_lines_are_cleaned_and_capped():
     assert chatgpt.split_lines({"lines": ["press cmd+t", " ", 3, "a\nb", "  wait 10  "]}) == [
-        "press cmd+t", "a", "b", "wait 10"]
-    assert chatgpt.split_lines({"lines": "done \"x\""}) == ['done "x"']
+        "press cmd+t",
+        "a",
+        "b",
+        "wait 10",
+    ]
+    assert chatgpt.split_lines({"lines": 'done "x"'}) == ['done "x"']
     assert chatgpt.split_lines({"nope": 1}) == [] and chatgpt.split_lines(None) == []
     assert len(chatgpt.split_lines({"lines": ["wait 1"] * 100})) == chatgpt.MAX_LINES_PER_CALL
     assert len(chatgpt.split_lines({"lines": ["x" * 5000]})[0]) == chatgpt.MAX_LINE_CHARS
@@ -407,8 +500,17 @@ def note(method, **params):
 def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
     async def turn(t):
         await t.from_codex.put(note("item/started", item={"type": "reasoning", "id": "r"}))
-        await t.from_codex.put({"id": 7, **note("item/tool/call", callId="c", tool="freefall_commands",
-                                                arguments={"lines": ["press cmd+t", 'done "ok"']})})
+        await t.from_codex.put(
+            {
+                "id": 7,
+                **note(
+                    "item/tool/call",
+                    callId="c",
+                    tool="freefall_commands",
+                    arguments={"lines": ["press cmd+t", 'done "ok"']},
+                ),
+            }
+        )
         await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta="All queued."))
         await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
 
@@ -427,12 +529,93 @@ def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
     assert not any(m.get("method") == "turn/interrupt" for m in t.sent)  # completed turns are not interrupted
 
 
-@pytest.mark.parametrize("item", [
-    {"type": "commandExecution", "id": "c", "command": "ls"},
-    {"type": "webSearch", "id": "w", "query": "x"},
-    {"type": "mcpToolCall", "id": "m", "server": "s", "tool": "t"},
-    {"type": "dynamicToolCall", "id": "d", "tool": "something_else"},
-])
+def test_a_cancelled_request_is_cancelled_at_every_loop_step():
+    """CodexClient.request (thread/start, turn/start) cancelled at each loop
+    step around Codex's immediate reply: a cancel the task accepted always
+    ends in CancelledError, never in a returned reply."""
+
+    class Echo(MemoryTransport):
+        async def send(self, msg):
+            await super().send(msg)
+            if "id" in msg and "method" in msg:
+                self.from_codex.put_nowait({"id": msg["id"], "result": {"ok": True}})
+
+    async def go():
+        t = Echo()
+        client = chatgpt.CodexClient(t)
+        client._reader = asyncio.create_task(client._read_loop())
+        lost = []
+        try:
+            for step in range(12):
+                task = asyncio.create_task(client.request("ping", {}, timeout=5))
+                for _ in range(step):
+                    await asyncio.sleep(0)
+                if not task.cancel():
+                    continue  # it had already finished: nothing to drop
+                try:
+                    await task
+                    lost.append(step)
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            await client.close()
+        return lost
+
+    assert asyncio.run(go()) == []
+
+
+def test_a_cancel_that_lands_as_a_message_arrives_still_cancels_the_turn():
+    """The brain cancels a speculative planner turn when step_done says the
+    task is done. On Python 3.11, asyncio.wait_for dropped that cancel when
+    Codex's next message (here turn/completed) arrived in the same loop step:
+    the stream then ended normally and the brain waited forever for a turn
+    it had cancelled. The cancel must win."""
+    got: list[str] = []
+    outcome: dict = {}
+
+    async def turn(t):
+        await t.from_codex.put(
+            {
+                "id": 7,
+                **note("item/tool/call", callId="c", tool="freefall_commands", arguments={"lines": ['done "ok"']}),
+            }
+        )
+
+    async def consume(p):
+        async def read():
+            async for chunk in p.stream(MSGS, images=[FRAME]):
+                got.append(chunk)
+
+        task = asyncio.create_task(read())
+        while not got:
+            await asyncio.sleep(0)
+        for _ in range(5):
+            await asyncio.sleep(0)  # the stream is back waiting for Codex's next message
+        client = next(iter(chatgpt._CLIENTS.values()))
+        # The message and the cancel in the same loop step: the turn is still
+        # running when it is cancelled.
+        client._threads["T"].put_nowait(note("turn/completed", turn={"id": "U", "status": "completed"}))
+        assert task.cancel()
+        try:
+            await asyncio.wait_for(task, 5)
+            outcome["result"] = "finished"
+        except asyncio.CancelledError:
+            outcome["result"] = "cancelled"
+
+    run_memory(turn, consume)
+    assert got == ['done "ok"\n']
+    assert outcome["result"] == "cancelled"
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "commandExecution", "id": "c", "command": "ls"},
+        {"type": "webSearch", "id": "w", "query": "x"},
+        {"type": "mcpToolCall", "id": "m", "server": "s", "tool": "t"},
+        {"type": "dynamicToolCall", "id": "d", "tool": "something_else"},
+    ],
+)
 def test_any_other_tool_stops_the_step_and_interrupts_codex(item):
     async def turn(t):
         await t.from_codex.put(note("item/started", item=item))
@@ -460,11 +643,71 @@ def test_approval_requests_are_cancelled():
     assert {"id": 9, "result": {"decision": "cancel"}} in t.sent
 
 
+# What Codex sent in public issue #1492: the API's JSON body as its message.
+PLAN_MODEL_ERROR = json.dumps(
+    {
+        "type": "error",
+        "status": 400,
+        "error": {
+            "type": "invalid_request_error",
+            "message": "The 'gpt-6.1-terra' model is not supported when using Codex with a ChatGPT account.",
+            "code": "model_not_found",
+            "subreason": "chatgpt_account_model_not_supported",
+        },
+    },
+    separators=(",", ":"),
+)
+
+
+@pytest.mark.parametrize(
+    "model, hint",
+    [
+        ("", "Codex used the model in its own settings"),
+        ("gpt-6.1-terra", 'Freefall asked Codex for "gpt-6.1-terra". Set the model to "default"'),
+    ],
+)
+def test_a_model_the_plan_does_not_offer_reads_plainly_and_says_what_to_do(model, hint):
+    async def turn(t):
+        await t.from_codex.put(note("error", error={"message": PLAN_MODEL_ERROR}, willRetry=False))
+
+    async def consume(p):
+        p.model = model
+        with pytest.raises(ProviderError) as caught:
+            async for _ in p.stream(MSGS):
+                pass
+        return str(caught.value)
+
+    text, _ = run_memory(turn, consume)
+    assert text.startswith(
+        "Codex error: The 'gpt-6.1-terra' model is not supported when using Codex with a ChatGPT account."
+    )
+    assert '{"type"' not in text and hint in text
+
+
+def test_codex_error_keeps_plain_messages_and_cut_json():
+    assert chatgpt.codex_error("Codex error", {"message": "rate limited"}, "") == "Codex error: rate limited"
+    assert chatgpt.codex_error("Codex error", {}, "") == "Codex error: unknown"
+    assert chatgpt.codex_error("Codex turn failed", "not a dict", None) == "Codex turn failed: unknown"
+    # A prefix before the JSON stays; a body with no inner message stays raw.
+    assert chatgpt.codex_error("Codex error", {"message": 'upstream 400: {"error":{"message":"bad"}}'}, "") == (
+        "Codex error: upstream 400: bad"
+    )
+    assert chatgpt.codex_error("Codex error", {"message": '{"detail":1}'}, "") == 'Codex error: {"detail":1}'
+    # A body cut short is not JSON: the raw text stays, and the hint still comes.
+    cut = chatgpt.codex_error("Codex error", {"message": PLAN_MODEL_ERROR[:200]}, None)
+    assert cut.startswith('Codex error: {"type":"error"') and 'Set the model to "default"' in cut
+
+
 def test_stopping_mid_turn_interrupts_codex():
     """Esc twice cancels the brain's task while Codex is still thinking."""
+
     async def turn(t):
-        await t.from_codex.put({"id": 7, **note("item/tool/call", callId="c", tool="freefall_commands",
-                                                arguments={"lines": ["press cmd+t"]})})
+        await t.from_codex.put(
+            {
+                "id": 7,
+                **note("item/tool/call", callId="c", tool="freefall_commands", arguments={"lines": ["press cmd+t"]}),
+            }
+        )
 
     async def consume(p):
         gen = p.stream(MSGS)
@@ -536,6 +779,28 @@ def test_a_hung_turn_times_out_and_is_interrupted(codex, monkeypatch):
     assert any(e.get("in", {}).get("method") == "turn/interrupt" for e in codex.entries())
 
 
+def test_codex_login_works_without_restarting_the_brain(codex):
+    """Public #1533: a brain started while Codex was signed out kept that
+    app-server, so `codex login` was ignored until Freefall restarted."""
+    codex.mode("signed-out")
+    p = provider_for(codex)
+
+    async def go():
+        try:
+            for _ in range(2):
+                with pytest.raises(ProviderError, match="not signed in"):
+                    "".join([c async for c in p.stream(MSGS)])
+            codex.mode("lines")  # the user runs `codex login`
+            return "".join([c async for c in p.stream(MSGS)])
+        finally:
+            await chatgpt.close_all()
+
+    assert asyncio.run(go()) == 'press cmd+t\ndone "opened a new Safari tab"\n'
+    starts = [e for e in codex.entries() if e.get("argv", [None])[0] == "app-server"]
+    assert len(starts) == 3  # each signed-out app-server was closed, not reused
+    assert not chatgpt._CLIENTS or all(c.account for c in chatgpt._CLIENTS.values())
+
+
 def test_one_codex_process_serves_many_turns(codex):
     p = provider_for(codex)
 
@@ -575,8 +840,13 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
                     unix_serve(hub.websocket, tmp + "/ws"),
                     unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
                 ):
-                    await send(ws, "session.create", mode="dry-run", modes=["dry-run", "background", "drive"],
-                               target_app="FixtureApp")
+                    await send(
+                        ws,
+                        "session.create",
+                        mode="dry-run",
+                        modes=["dry-run", "background", "drive"],
+                        target_app="FixtureApp",
+                    )
                     await ws.send(jpeg_frame())
                     await send(ws, "input.text.append", text="open a new Safari tab")
                     async with asyncio.timeout(15):
@@ -586,8 +856,11 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
                             d = ev["data"]
                             if ev["type"] == "computer.commands":
                                 for c in d["cmds"]:
-                                    await send(ws, "computer.command.results",
-                                               results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+                                    await send(
+                                        ws,
+                                        "computer.command.results",
+                                        results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)],
+                                    )
                             elif ev["type"] == "error":
                                 raise AssertionError(d)
                             elif ev["type"] == "task.updated" and d.get("state") in ("done", "stopped", "failed"):
@@ -608,5 +881,7 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
     sent = [e["in"] for e in codex.entries() if "in" in e]
     tool_answers = [m for m in sent if "result" in m and "contentItems" in m["result"]]
     assert len(tool_answers) == 1
-    print(f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, "
-          f"{len(safety)} safety check(s) allow, final state {final['state']}")
+    print(
+        f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, "
+        f"{len(safety)} safety check(s) allow, final state {final['state']}"
+    )

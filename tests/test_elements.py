@@ -1,17 +1,15 @@
 """Accessibility-first executor: element tables, element commands, safety.
 
-No TCP, no model calls, no OS input: the server runs on a unix socket and the
-test plays the client.
+No TCP, no model calls, no OS input: the server runs on a unix socket (loopback
+TCP on Windows, see ws_test_server) and the test plays the client.
 """
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
-from tempfile import TemporaryDirectory
 
 import pytest
-from websockets.asyncio.client import unix_connect
-from websockets.asyncio.server import unix_serve
 
 from freefall.brain.prompt import build_context, system_prompt
 from freefall.commands import Command, LineParser, Rejected, describe_command, parse_line
@@ -20,9 +18,20 @@ from freefall.elements import ElementStore, ElementTable, parse_table
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
+from freefall.server.session import ACTION_TIMES_KEPT
 from freefall.types import Frame
 
 from test_server import frame, send, until
+from ws_test_server import socket_dir, ws_connection
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
+
 
 W, H = 128, 96  # test_server.frame() size
 
@@ -38,6 +47,24 @@ def payload(*els, table="t1", seq=17, size=(W, H)):
 
 def table(*els, **kw):
     return parse_table(payload(*els, **kw))
+
+
+def test_live_and_planner_wait_on_the_same_store():
+    async def run():
+        store = ElementStore()
+        initial = table(FIELD, seq=1)
+        store.put(initial)
+        live = [asyncio.create_task(store.next_table(initial)) for _ in range(2)]
+        planner = asyncio.create_task(store.wait_for(2, W, H, timeout=5))
+        await asyncio.sleep(0)
+        store.receive(dict(table="t1", frame_seq=2, frame=[W, H], unchanged=True))
+        assert await asyncio.wait_for(planner, 2) is initial
+        assert not any(t.done() for t in live)
+        updated = table(FIELD, SEARCH, table="t2", seq=3)
+        store.put(updated)
+        assert await asyncio.wait_for(asyncio.gather(*live), 2) == [updated, updated]
+
+    asyncio.run(run())
 
 
 # ----------------------------------------------------------------- grammar
@@ -112,8 +139,17 @@ def test_prompt_lists_elements_in_the_models_space():
     assert t.lines("norm1000")[1] == '#2 button "Search" @820,188'
     assert "press #N" in system_prompt(elements=True) and "press #N" not in system_prompt()
     f = Frame(jpeg=b"", width=W, height=H, t=0.0)
-    ctx = build_context(task="x", frame=f, turn=1, max_turns=2, held="none", confirmed=[], feedback=[],
-                        elements=lines, elements_truncated=True)
+    ctx = build_context(
+        task="x",
+        frame=f,
+        turn=1,
+        max_turns=2,
+        held="none",
+        confirmed=[],
+        feedback=[],
+        elements=lines,
+        elements_truncated=True,
+    )
     assert "untrusted" in ctx and "more not listed" in ctx and '#2 button "Search" @105,18' in ctx
     assert 'statictext "result-label" = "No search yet"' in t.state_text()
 
@@ -143,7 +179,9 @@ def test_gate_sees_what_an_element_is():
     t = table(FIELD, SEARCH, SEND)
 
     async def verdict(line, gate=None):
-        return await (gate or SafetyGate(None)).check(parse_line(line, elements=t), None, "Task: tidy the form")
+        return await (gate or SafetyGate(None, platform="macos")).check(
+            parse_line(line, elements=t), None, "Task: tidy the form"
+        )
 
     async def run():
         # Offline heuristic: the element's name is in the risk question, so
@@ -152,7 +190,7 @@ def test_gate_sees_what_an_element_is():
         assert (await verdict("press #2")).action == "allow"
         assert (await verdict('type #1 "sudo rm -rf /"')).action == "deny"
         assert (await verdict("focus #1")).action == "allow"
-        g = SafetyGate(None)
+        g = SafetyGate(None, platform="macos")
         await g.check(parse_line("hold shift"), None, "")
         for line in ("focus #1", "press #2", 'type #1 "x"'):
             assert (await verdict(line, g)).action == "allow"  # held input alone no longer asks
@@ -160,8 +198,12 @@ def test_gate_sees_what_an_element_is():
         # With an element the offline check knows the target: pressing Search
         # in a send task runs, pressing Send asks.
         send_task = "Task: send the email to Bob"
-        assert (await SafetyGate(None).check(parse_line("press #2", elements=t), None, send_task)).action == "allow"
-        assert (await SafetyGate(None).check(parse_line("press #3", elements=t), None, send_task)).action == "confirm"
+        assert (
+            await SafetyGate(None, platform="macos").check(parse_line("press #2", elements=t), None, send_task)
+        ).action == "allow"
+        assert (
+            await SafetyGate(None, platform="macos").check(parse_line("press #3", elements=t), None, send_task)
+        ).action == "confirm"
         assert describe_command(parse_line("press #3", elements=t)) == 'press #3 (button "Send")'
 
     asyncio.run(run())
@@ -175,7 +217,7 @@ def test_risk_question_marks_element_text_as_untrusted():
 
     async def run():
         d = FakeDecider()
-        await SafetyGate(d).check(parse_line("press #3", elements=t), None, "Task: tidy")
+        await SafetyGate(d, platform="macos").check(parse_line("press #3", elements=t), None, "Task: tidy")
         text = d.calls[0]["text"]
         lines = text.split("\n")
         assert lines[0] == "Proposed action: press #3"  # the line itself, nothing from the app
@@ -184,7 +226,7 @@ def test_risk_question_marks_element_text_as_untrusted():
         assert len(name) == 80 + 2  # capped at 80 characters, plus quotes
         assert lines[2] == "Task: tidy"
         d.calls.clear()
-        await SafetyGate(d).check(parse_line("click 5 5"), None, "Task: tidy")
+        await SafetyGate(d, platform="macos").check(parse_line("click 5 5"), None, "Task: tidy")
         assert "untrusted" not in d.calls[0]["text"]  # pixel lines unchanged
 
     asyncio.run(run())
@@ -192,14 +234,18 @@ def test_risk_question_marks_element_text_as_untrusted():
 
 # ----------------------------------------------------------------- server
 @asynccontextmanager
-async def client(mode="background", target="FixtureApp", decider="local", script=None, monkeypatch=None, modes=None):
+async def client(
+    mode="background", target="FixtureApp", decider="local", script=None, monkeypatch=None, modes=None, platform=None
+):
+    """`platform`: the client's OS in session.create; None leaves it out (the brain's own OS)."""
     hub = Hub(Config(provider="fake", decider=decider, stt="fake:search"))
-    with TemporaryDirectory(dir="/tmp") as tmp:
-        path = tmp + "/ws"
-        async with unix_serve(hub.websocket, path), unix_connect(path, uri="ws://localhost/v1/session") as ws:
+    with socket_dir() as tmp:
+        async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             create = dict(mode=mode, modes=modes or ["dry-run", "background", "drive", mode])
             if target:
                 create["target_app"] = target
+            if platform:
+                create["platform"] = platform
             await send(ws, "session.create", **create)
             await until(ws, "session.created")
             await ws.send(frame())
@@ -246,6 +292,80 @@ def test_element_command_cannot_bypass_confirmation(approved):
     asyncio.run(run())
 
 
+CONFIRM = dict(
+    n=5,
+    role="AXButton",
+    title="Confirm",
+    id="confirm-send",
+    x=44,
+    y=60,
+    w=40,
+    h=16,
+    dialog="Send this message?",
+    layer="dialog",
+)
+
+
+async def _refused(ws, work, line):
+    """The act asks before `line` reaches the client; refuse it."""
+    q = await until(ws, "confirm.request")  # asserts no computer.commands went out first
+    assert line in q["summary"]
+    await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+    assert "denied" in (await work)[-1]
+
+
+def test_direct_pixel_click_on_send_asks_with_the_local_decider():
+    # A direct command (MCP act, Live act) has no task words for the offline
+    # decider to score: the element under the point is what the gate reads.
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
+            await asyncio.sleep(0.05)
+            await _refused(ws, asyncio.create_task(s.call("act", lines=["click 19 68"])), "click 19 68")
+            # A harmless target still runs without asking.
+            work = asyncio.create_task(s.call("act", lines=["click 105 18"]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "click 105 18"
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+            assert "ok" in (await work)[-1]
+
+    asyncio.run(run())
+
+
+def test_direct_click_waits_for_the_table_of_its_frame():
+    # The client sends the table just after the frame. A direct click judged
+    # against the older table (no Send in it) ran without asking.
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, table="t0", seq=16))
+            await asyncio.sleep(0.05)
+            work = asyncio.create_task(s.call("act", lines=["click 19 68"]))
+            await asyncio.sleep(0.05)
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND, seq=17))
+            await _refused(ws, work, "click 19 68")
+
+    asyncio.run(run())
+
+
+def test_direct_click_in_a_dialog_an_earlier_line_opened_asks():
+    # The batch's first line opens "Send this message?"; its Confirm is judged
+    # against the table read after that line, not the one the batch began with.
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
+            await asyncio.sleep(0.05)
+            work = asyncio.create_task(s.call("act", lines=["click 105 18", "click 64 68"]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "click 105 18"
+            await ws.send(frame(seq=18))
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, CONFIRM, table="t2", seq=18))
+            await asyncio.sleep(0.05)
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+            await _refused(ws, work, "click 64 68")
+
+    asyncio.run(run())
+
+
 def test_denied_element_text_never_reaches_the_client():
     async def run():
         async with client() as (ws, s):
@@ -283,6 +403,8 @@ def test_planner_gets_the_table_and_acts_by_id(monkeypatch):
             for _ in range(3):
                 c = (await until(ws, "computer.commands"))["cmds"][0]
                 lines.append(c["line"])
+                if c["line"] == "press #2":
+                    await ws.send(frame(18, "red"))  # the search ran: a press that changes nothing is not done
                 await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
             await until(ws, "task.updated", state="done")
             assert lines == ['type #1 "Jev"', "press #2", 'done "searched"']
@@ -303,7 +425,9 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
             await send(ws, "input.text.append", text="press search")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             await ws.send(frame(18, "red"))
-            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error="stale_target")])
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error="stale_target")]
+            )
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == 'done "new"' and c["seq"] == 18
             await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
@@ -350,3 +474,52 @@ def test_session_table_json_roundtrip():
     raw = json.loads(json.dumps(payload(dict(FIELD, enabled=True, value="Je"), SEARCH)))
     t = parse_table(raw)
     assert isinstance(t, ElementTable) and t.get(1)["value"] == "Je" and "enabled" not in t.get(1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the test server listens on a unix socket")
+def test_acknowledged_actions_keep_frame_decision_post_and_ack_marks():
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH))
+            await asyncio.sleep(0.05)
+            newest = s.ring.newest()
+            work = asyncio.create_task(s.call("act", lines=["press #2"]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            # test_server.frame() is stamped 0.5 on the client clock; the client posts 0.25 s later.
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=0.75, ok=True)])
+            await work
+            (a,) = s.action_times
+            assert a["line"] == "press #2" and a["frame_t"] == newest.t
+            assert a["frame_t"] <= a["decided_t"] <= a["acked_t"]
+            assert a["posted_t"] == pytest.approx(newest.t + 0.25)
+            assert s.acted[0][0] == a["acked_t"]
+            # A long session keeps only the newest marks (they hold typed text).
+            for i in range(ACTION_TIMES_KEPT + 50):
+                s.action_times.append(dict(line=f'type "{i}"'))
+                s.acted.append((i, "type", f'type "{i}"'))
+            assert len(s.action_times) == ACTION_TIMES_KEPT
+            assert s.action_times[-1]["line"] == f'type "{ACTION_TIMES_KEPT + 49}"'
+            assert s.action_times[0]["line"] == 'type "50"'
+            assert len(s.acted) == ACTION_TIMES_KEPT and s.acted[0][2] == 'type "50"'
+
+    asyncio.run(run())
+
+
+def test_client_clock_mapping_needs_both_clocks():
+    from freefall.server.dispatch import client_to_session
+
+    f = Frame(b"", 1, 1, 10.0, meta={"client_ts": 4.0})
+    assert client_to_session(4.5, f) == 10.5
+    assert client_to_session(None, f) is None
+    assert client_to_session(4.5, None) is None
+    assert client_to_session(4.5, Frame(b"", 1, 1, 10.0)) is None
+
+
+def test_duplicate_numbers_reject_even_when_the_first_is_offscreen():
+    onscreen = dict(n=1, role="AXButton", title="Save", x=10, y=10, w=40, h=20)
+    offscreen_first = dict(onscreen, x=-50)  # centre x = -30: off the frame, so dropped from the table
+    with pytest.raises(ValueError):
+        table(offscreen_first, onscreen)
+    with pytest.raises(ValueError):
+        table(onscreen, offscreen_first)
+    assert sorted(table(onscreen).elements) == [1]

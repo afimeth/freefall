@@ -32,6 +32,7 @@ Each `stream()` call is one ephemeral thread with one turn: the brain sends a
 fresh system prompt and context every turn, so no history is kept in Codex.
 One app-server process is shared per event loop and binary.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -46,7 +47,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
@@ -54,8 +55,8 @@ MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
     "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
-    "Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type \"hello\", "
-    "done \"summary\"). Freefall checks every line with its safety gate before anything happens."
+    'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
+    'done "summary"). Freefall checks every line with its safety gate before anything happens.'
 )
 TOOL_SPEC: dict[str, Any] = {
     "type": "function",
@@ -86,10 +87,28 @@ TOOL_PREAMBLE = (
 # Codex features turned off for the Freefall process, when this Codex version
 # has them (an unknown `--disable` name makes Codex refuse to start).
 DISABLE_FEATURES = (
-    "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external", "computer_use",
-    "in_app_browser", "image_generation", "view_image", "multi_agent", "multi_agent_v2", "memories", "hooks",
-    "goals", "sleep_tool", "tool_suggest", "web_search_request", "web_search_cached", "standalone_web_search",
-    "skill_mcp_dependency_install", "request_permissions_tool",
+    "shell_tool",
+    "unified_exec",
+    "apps",
+    "plugins",
+    "browser_use",
+    "browser_use_external",
+    "computer_use",
+    "in_app_browser",
+    "image_generation",
+    "view_image",
+    "multi_agent",
+    "multi_agent_v2",
+    "memories",
+    "hooks",
+    "goals",
+    "sleep_tool",
+    "tool_suggest",
+    "web_search_request",
+    "web_search_cached",
+    "standalone_web_search",
+    "skill_mcp_dependency_install",
+    "request_permissions_tool",
 )
 # Fail closed: refuse to run a Codex that cannot turn these off.
 REQUIRED_DISABLED = ("shell_tool",)
@@ -101,8 +120,45 @@ _V1_APPROVALS = {"execCommandApproval", "applyPatchApproval"}
 _V2_APPROVALS = {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}
 
 SIGN_IN_HINT = "Run `codex login` in Terminal and choose Sign in with ChatGPT."
-INSTALL_HINT = ("Freefall could not find a trusted Codex CLI. Install it yourself (see developers.openai.com/codex), "
-                "run `codex login`, or set codex_bin / FREEFALL_CODEX_BIN to its absolute path.")
+INSTALL_HINT = (
+    "Freefall could not find a trusted Codex CLI. Install it yourself (see developers.openai.com/codex), "
+    "run `codex login`, or set codex_bin / FREEFALL_CODEX_BIN to its absolute path."
+)
+MODEL_NOT_ON_PLAN = re.compile(r"model_not_found|model is not supported|model[^.]{0,80}does not exist", re.I)
+
+
+def codex_error(prefix: str, err: Any, model: str | None) -> str:
+    """Codex's error in plain words. Codex often passes the API's JSON body
+    on as its message; the readable part is the inner message, which a
+    200-character cut of the raw JSON can lose. A model the ChatGPT plan does
+    not offer gets a next step: `model` is the name Freefall asked for, "" when
+    it asked for none (Codex then uses the model from its own settings), and
+    None when the caller does not know."""
+    raw = str((err.get("message") if isinstance(err, dict) else None) or "unknown")
+    text, code = raw, ""
+    start = raw.find("{")
+    if start >= 0:
+        try:
+            body, _ = json.JSONDecoder().raw_decode(raw[start:])
+        except ValueError:
+            body = None
+        inner = body.get("error") if isinstance(body, dict) else None
+        inner = inner if isinstance(inner, dict) else body if isinstance(body, dict) else {}
+        if isinstance(inner.get("message"), str) and inner["message"].strip():
+            text = (raw[:start].strip(" :") + ": " if raw[:start].strip(" :") else "") + inner["message"].strip()
+            code = str(inner.get("code") or "")
+    out = f"{prefix}: {text[:300]}"
+    if code == "model_not_found" or MODEL_NOT_ON_PLAN.search(raw):
+        if model:
+            out += f' Freefall asked Codex for "{model[:80]}". Set the model to "default" so Codex picks one your ChatGPT plan includes.'
+        elif model == "":
+            out += (
+                ' Freefall asked for no model, so Codex used the model in its own settings (the "model" line in'
+                " ~/.codex/config.toml). Remove that line or set a model your ChatGPT plan includes."
+            )
+        else:
+            out += ' Set the model to "default", and check the "model" line in ~/.codex/config.toml.'
+    return out
 
 
 # ------------------------------------------------------------------ finding the CLI
@@ -115,14 +171,33 @@ _SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
-    dirs = [str(home / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", str(home / ".npm-global/bin"),
-            str(home / ".bun/bin"), str(home / ".volta/bin"), str(home / ".cargo/bin")]
+    dirs = [
+        str(home / ".local/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        str(home / ".npm-global/bin"),
+        str(home / ".bun/bin"),
+        str(home / ".volta/bin"),
+        str(home / ".cargo/bin"),
+    ]
     dirs += sorted(glob(str(home / ".nvm/versions/node/*/bin")), reverse=True)
     return dirs
 
 
+def ownership_issue() -> str | None:
+    """Windows needs a native ownership check before we can trust a CLI."""
+    if not hasattr(os, "getuid"):
+        return (
+            "Freefall could not find a trusted Codex CLI because file ownership checks "
+            "are unavailable on this platform. Choose another provider."
+        )
+    return None
+
+
 def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    if ownership_issue():
+        return False
     try:
         st = path.stat()
     except OSError:
@@ -173,6 +248,8 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     current-folder entries are skipped). Every candidate must pass
     `trusted_executable`. Callers keep the returned path and use it for every
     Codex command they run."""
+    if ownership_issue():
+        return None
     env = os.environ if env is None else env
     explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
     if explicit:
@@ -191,9 +268,27 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
 
 # Environment the Codex CLI gets: what it needs to run and reach the network,
 # never the brain's API keys (OPENAI_API_KEY and friends) or anything else.
-_ENV_KEEP = {"HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "TERM", "CODEX_HOME", "SSL_CERT_FILE",
-             "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "https_proxy", "http_proxy",
-             "no_proxy", "all_proxy", "__CF_USER_TEXT_ENCODING"}
+_ENV_KEEP = {
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "TERM",
+    "CODEX_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "all_proxy",
+    "__CF_USER_TEXT_ENCODING",
+}
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -202,8 +297,12 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
     out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
-    folders = [os.path.dirname(codex), os.path.dirname(os.path.realpath(codex)),
-               *_candidate_dirs(home or Path.home()), *_SYSTEM_PATH]
+    folders = [
+        os.path.dirname(codex),
+        os.path.dirname(os.path.realpath(codex)),
+        *_candidate_dirs(home or Path.home()),
+        *_SYSTEM_PATH,
+    ]
     path: list[str] = []
     for f in folders:
         if f not in path and os.path.isdir(f) and _safe_owner(Path(f)):
@@ -216,14 +315,21 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
     """Run a Codex CLI command: trimmed environment, home folder as the working
     folder (no project config from wherever the brain was started)."""
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                              env=child_env(argv[0]), cwd=str(Path.home()))
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=child_env(argv[0]),
+            cwd=str(Path.home()),
+        )
     except (OSError, subprocess.SubprocessError):
         return None
 
 
 def login_status(codex: str, run: Callable[..., Any] = _run) -> str:
-    """"chatgpt", "api-key", "signed-out" or "unknown". Runs `codex login status`
+    """ "chatgpt", "api-key", "signed-out" or "unknown". Runs `codex login status`
     and classifies its words; the output itself is never returned or printed."""
     r = run([codex, "login", "status"])
     if r is None:
@@ -276,8 +382,10 @@ def launch_argv(codex: str, run: Callable[..., Any] = _run) -> list[str]:
     features = available_features(codex, run)
     missing = [f for f in REQUIRED_DISABLED if f not in features]
     if missing:
-        raise ProviderError(f"this Codex CLI cannot turn off {', '.join(missing)}, so Freefall will not run it. "
-                            "Update Codex (`codex --version`) and try again.")
+        raise ProviderError(
+            f"this Codex CLI cannot turn off {', '.join(missing)}, so Freefall will not run it. "
+            "Update Codex (`codex --version`) and try again."
+        )
     flags = [x for f in DISABLE_FEATURES if f in features for x in ("--disable", f)]
     names = mcp_server_names(codex, run, flags)
     if names is None:
@@ -285,16 +393,21 @@ def launch_argv(codex: str, run: Callable[..., Any] = _run) -> list[str]:
     argv = [codex, "app-server", *flags, "-c", 'web_search="disabled"']
     for name in names:  # every server, also those already off: the override is what we can prove
         if not _BARE_KEY.match(name):
-            raise ProviderError(f"cannot turn off the Codex MCP server {name!r} for Freefall; rename or disable "
-                                "it in ~/.codex/config.toml")
+            raise ProviderError(
+                f"cannot turn off the Codex MCP server {name!r} for Freefall; rename or disable "
+                "it in ~/.codex/config.toml"
+            )
         argv += ["-c", f"mcp_servers.{name}.enabled=false"]
     return argv
 
 
 def disabled_mcp_servers(argv: Sequence[str]) -> set[str]:
     """The MCP server names `launch_argv` turned off."""
-    return {a[len("mcp_servers."):-len(".enabled=false")] for a in argv
-            if a.startswith("mcp_servers.") and a.endswith(".enabled=false")}
+    return {
+        a[len("mcp_servers.") : -len(".enabled=false")]
+        for a in argv
+        if a.startswith("mcp_servers.") and a.endswith(".enabled=false")
+    }
 
 
 async def verify_no_mcp(client: "CodexClient", disabled: set[str]) -> None:
@@ -309,16 +422,19 @@ async def verify_no_mcp(client: "CodexClient", disabled: set[str]) -> None:
         try:
             page = await client.request("mcpServerStatus/list", params, timeout=30)
         except ProviderError as exc:
-            raise ProviderError(f"could not confirm that Codex MCP servers are off ({exc}), so Freefall will not "
-                                "use this Codex") from exc
+            raise ProviderError(
+                f"could not confirm that Codex MCP servers are off ({exc}), so Freefall will not use this Codex"
+            ) from exc
         data = page.get("data") if isinstance(page, dict) else None
         if not isinstance(data, list):
             raise ProviderError("could not confirm that Codex MCP servers are off (unexpected answer)")
         for server in data:
             name = server.get("name") if isinstance(server, dict) else None
             if name not in disabled or server.get("tools"):
-                raise ProviderError(f"the Codex MCP server {name!r} is still on, so Freefall will not use this Codex. "
-                                    "Disable it in ~/.codex/config.toml")
+                raise ProviderError(
+                    f"the Codex MCP server {name!r} is still on, so Freefall will not use this Codex. "
+                    "Disable it in ~/.codex/config.toml"
+                )
         cursor = page.get("nextCursor")
         if not cursor:
             return
@@ -368,8 +484,13 @@ class ProcessTransport(Transport):
     async def start(self) -> None:
         try:
             self.proc = await asyncio.create_subprocess_exec(
-                *self.argv, cwd=self.cwd, env=self.env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, limit=32 * 1024 * 1024,
+                *self.argv,
+                cwd=self.cwd,
+                env=self.env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=32 * 1024 * 1024,
             )
         except OSError as exc:
             raise ProviderError(f"could not start the Codex CLI ({exc.strerror or exc})") from exc
@@ -417,8 +538,9 @@ class ProcessTransport(Transport):
             try:
                 if p.stdin and not p.stdin.is_closing():
                     p.stdin.close()
-                await asyncio.wait_for(p.wait(), 2)
-            except (asyncio.TimeoutError, ProcessLookupError, OSError):
+                async with asyncio.timeout(2):
+                    await p.wait()
+            except (TimeoutError, ProcessLookupError, OSError):
                 try:
                     p.kill()
                     await p.wait()
@@ -446,10 +568,14 @@ class CodexClient:
 
     async def start(self) -> None:
         self._reader = asyncio.create_task(self._read_loop())
-        await self.request("initialize", {
-            "clientInfo": {"name": "freefall", "title": "Freefall", "version": __version__},
-            "capabilities": {"experimentalApi": True},  # needed for dynamicTools
-        }, timeout=30)
+        await self.request(
+            "initialize",
+            {
+                "clientInfo": {"name": "freefall", "title": "Freefall", "version": __version__},
+                "capabilities": {"experimentalApi": True},  # needed for dynamicTools
+            },
+            timeout=30,
+        )
         await self.t.send({"method": "initialized"})
         acct = await self.request("account/read", {}, timeout=30)
         self.account = acct.get("account") if isinstance(acct, dict) else None
@@ -472,7 +598,9 @@ class CodexClient:
             pass
         finally:
             self.closed = True
-            gone = ProviderError("the Codex CLI stopped" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else ""))
+            gone = ProviderError(
+                "the Codex CLI stopped" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else "")
+            )
             for fut in self._pending.values():
                 if not fut.done():
                     fut.set_exception(gone)
@@ -492,13 +620,16 @@ class CodexClient:
         self._pending[rid] = fut
         await self.t.send({"method": method, "id": rid, "params": params})
         try:
-            msg = await asyncio.wait_for(fut, timeout)
-        except asyncio.TimeoutError as exc:
+            # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
+            # cancel that lands as the reply arrives (see stream()).
+            async with asyncio.timeout(timeout):
+                msg = await fut
+        except TimeoutError as exc:
             self._pending.pop(rid, None)
             raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
         if "error" in msg:
             err = msg["error"] if isinstance(msg["error"], dict) else {}
-            raise ProviderError(f"Codex {method} failed: {str(err.get('message') or 'error')[:200]}")
+            raise ProviderError(codex_error(f"Codex {method} failed", err, None))
         return msg.get("result")
 
     async def reply(self, request: dict, result: Any = None, error: dict | None = None) -> None:
@@ -531,8 +662,9 @@ _CLIENTS: dict[tuple[str, ...], CodexClient] = {}
 _LOCKS: dict[tuple[str, ...], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
 
 
-async def shared_client(argv: list[str], cwd: str | None,
-                        transport_factory: Callable[[list[str], str | None], Transport] | None = None) -> CodexClient:
+async def shared_client(
+    argv: list[str], cwd: str | None, transport_factory: Callable[[list[str], str | None], Transport] | None = None
+) -> CodexClient:
     loop = asyncio.get_running_loop()
     key = tuple(argv)
     if key not in _LOCKS or _LOCKS[key][0] is not loop:
@@ -554,6 +686,12 @@ async def shared_client(argv: list[str], cwd: str | None,
         except BaseException:
             await client.close()
             raise
+        if not client.account:
+            # A signed-out app-server is never kept: it read the login once at
+            # start, so after `codex login` the next request must start a new
+            # one to see it (public #1533).
+            await client.close()
+            raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         _CLIENTS[key] = client
         return client
 
@@ -594,8 +732,9 @@ def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[s
     else:
         text = "\n\n".join(f"[{m.role}]\n{m.content}" for m in convo)
     items: list[dict] = [{"type": "image", "url": f.data_url()} for f in images]
-    items.append({"type": "text", "text": text or "Look at the screen and choose the next commands.",
-                  "text_elements": []})
+    items.append(
+        {"type": "text", "text": text or "Look at the screen and choose the next commands.", "text_elements": []}
+    )
     return TOOL_PREAMBLE + system, items
 
 
@@ -606,10 +745,17 @@ class ChatGPTProvider:
     supports_audio_in = False
     coordinate_space = "pixels"
 
-    def __init__(self, model: str = "", *, codex_bin: str | None = None, workdir: str | None = None,
-                 effort: str = "low", argv: list[str] | None = None,
-                 transport_factory: Callable[[list[str], str | None], Transport] | None = None,
-                 turn_timeout_s: float = 90.0):
+    def __init__(
+        self,
+        model: str = "",
+        *,
+        codex_bin: str | None = None,
+        workdir: str | None = None,
+        effort: str = "low",
+        argv: list[str] | None = None,
+        transport_factory: Callable[[list[str], str | None], Transport] | None = None,
+        turn_timeout_s: float = 90.0,
+    ):
         self.model = "" if model in ("", "default") else model
         self.name = f"chatgpt:{self.model or 'default'}"
         self.codex_bin = codex_bin
@@ -623,7 +769,7 @@ class ChatGPTProvider:
     def _launch(self) -> list[str]:
         if self._argv is None:
             if not self.codex_bin:
-                raise ProviderError(INSTALL_HINT)
+                raise ProviderError(ownership_issue() or INSTALL_HINT)
             self._argv = launch_argv(self.codex_bin)
         return self._argv
 
@@ -635,6 +781,12 @@ class ChatGPTProvider:
         if not client.account:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         return client
+
+    async def warm(self) -> None:
+        """Start the shared app-server now (no thread, no turn, nothing sent
+        about the screen), so the first request does not wait for it. A
+        failure here changes nothing: the first request reports it as before."""
+        await self._client()
 
     def _thread_params(self, instructions: str) -> dict:
         p: dict[str, Any] = {
@@ -672,6 +824,14 @@ class ChatGPTProvider:
         finished = False
         sent_lines = 0
         text: list[str] = []
+        # Each tool call runs once: Codex can deliver a call again (the same
+        # callId), also after a retry (an `error` with willRetry), which
+        # continues the reply rather than writing it again. The lines go out
+        # as Deltas at their offset in the reply, so the brain passes on only
+        # what did not already run (brain/stream_guard.py).
+        calls_seen: set[str] = set()
+        attempt = 0
+        attempt_len = 0
         try:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
@@ -679,56 +839,86 @@ class ChatGPTProvider:
             turn = await client.request("turn/start", turn_params)
             turn_id = str(((turn or {}).get("turn") or {}).get("id") or "")
             self.timing.mark_headers()
-            # A deadline per read, not asyncio.timeout(): that would span the
-            # yields below and could cancel the brain's own task.
+            # A deadline per read, never around the yields below: those would
+            # make it cancel the brain's own task. asyncio.timeout, not
+            # wait_for: on Python 3.11, wait_for drops a cancel that lands as
+            # the message arrives, and the brain then waits forever for a
+            # turn it cancelled (an early done during the Codex turn).
             deadline = asyncio.get_running_loop().time() + self.turn_timeout_s
             while True:
-                left = deadline - asyncio.get_running_loop().time()
-                if left <= 0:
+                if deadline - asyncio.get_running_loop().time() <= 0:
                     raise TimeoutError
-                msg = await asyncio.wait_for(queue.get(), left)
+                async with asyncio.timeout_at(deadline):
+                    msg = await queue.get()
                 if msg is None:
-                    raise ProviderError("the Codex CLI stopped mid-turn"
-                                        + (f": {client.t.stderr_tail()}" if client.t.stderr_tail() else ""))
+                    raise ProviderError(
+                        "the Codex CLI stopped mid-turn"
+                        + (f": {client.t.stderr_tail()}" if client.t.stderr_tail() else "")
+                    )
                 method = msg.get("method")
                 params = msg.get("params") or {}
                 if "id" in msg:  # a request from Codex
                     if method == "item/tool/call" and params.get("tool") == TOOL_NAME and not params.get("namespace"):
+                        call = str(params.get("callId") or "")
                         lines = split_lines(params.get("arguments"))
-                        await client.reply(msg, {"success": True, "contentItems": [{
-                            "type": "inputText",
-                            "text": f"Freefall received {len(lines)} line(s). Each one goes through its safety "
-                                    "gate; you will see the result in the next screenshot. End your turn now.",
-                        }]})
+                        repeat = bool(call) and call in calls_seen
+                        calls_seen.add(call)
+                        if repeat:
+                            lines = []  # already queued: answer again, run nothing
+                        await client.reply(
+                            msg,
+                            {
+                                "success": True,
+                                "contentItems": [
+                                    {
+                                        "type": "inputText",
+                                        "text": f"Freefall received {len(lines)} line(s). Each one goes through its safety "
+                                        "gate; you will see the result in the next screenshot. End your turn now.",
+                                    }
+                                ],
+                            },
+                        )
                         for line in lines:
                             self.timing.mark_token()
                             sent_lines += 1
-                            yield line + "\n"
+                            yield Delta(line + "\n", attempt_len, attempt)
+                            attempt_len += len(line) + 1
                         continue
                     await self._deny(client, msg)
-                    raise ProviderError(f"Codex asked for {method or 'a tool'}, which Freefall does not allow; "
-                                        "the step was stopped")
+                    raise ProviderError(
+                        f"Codex asked for {method or 'a tool'}, which Freefall does not allow; the step was stopped"
+                    )
                 if method == "item/started":
                     kind = (params.get("item") or {}).get("type")
                     tool = (params.get("item") or {}).get("tool")
                     if kind not in ALLOWED_ITEMS or (kind == "dynamicToolCall" and tool != TOOL_NAME):
-                        raise ProviderError(f"Codex started a {kind} step, which Freefall does not allow; "
-                                            "the step was stopped")
+                        raise ProviderError(
+                            f"Codex started a {kind} step, which Freefall does not allow; the step was stopped"
+                        )
                 elif method == "item/agentMessage/delta":
                     text.append(str(params.get("delta") or ""))
                 elif method == "thread/tokenUsage/updated":
-                    last = ((params.get("tokenUsage") or {}).get("last") or {})
+                    last = (params.get("tokenUsage") or {}).get("last") or {}
                     self.timing.input_tokens = last.get("inputTokens", self.timing.input_tokens)
                     self.timing.output_tokens = last.get("outputTokens", self.timing.output_tokens)
                 elif method == "error" and not params.get("willRetry"):
                     err = params.get("error") or {}
-                    raise ProviderError(f"Codex error: {str(err.get('message') or 'unknown')[:200]}")
+                    raise ProviderError(codex_error("Codex error", err, self.model))
+                elif method == "error":
+                    # Codex retries the request but continues the reply: a
+                    # tool call it finished was saved before it ran, so the
+                    # retry does not write those lines again. Only the failed
+                    # attempt's chat text is dropped. The lines already sent
+                    # keep their place (attempt and offset unchanged), so a
+                    # deliberate second "press tab" still runs; a call
+                    # delivered twice is caught by its callId above.
+                    text = []
                 elif method == "turn/completed":
                     finished = True
                     t = params.get("turn") or {}
                     if t.get("status") == "failed":
                         err = t.get("error") or {}
-                        raise ProviderError(f"Codex turn failed: {str(err.get('message') or 'unknown')[:200]}")
+                        raise ProviderError(codex_error("Codex turn failed", err, self.model))
                     break
             if not sent_lines and "".join(text).strip():
                 # The model wrote its lines as chat text: the parser and the
@@ -743,8 +933,9 @@ class ChatGPTProvider:
                 # Stopped (Esc twice, a new utterance, an error): stop Codex too.
                 # Fire and forget, so cancellation is never held up.
                 try:
-                    task = asyncio.ensure_future(client.request(
-                        "turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5))
+                    task = asyncio.ensure_future(
+                        client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
+                    )
                     task.add_done_callback(lambda t: t.cancelled() or t.exception())
                 except RuntimeError:
                     pass  # the event loop is already shutting down

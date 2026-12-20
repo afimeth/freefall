@@ -1,12 +1,14 @@
-"""Issue #86: Background mode never plans global shortcuts, and `done` after
-`open "App"` is checked against the frontmost app."""
+"""Issue #86: Background mode never plans global shortcuts, and in Drive mode
+`done` after `open "App"` is checked against the frontmost app. (The prompt
+side, open "Name" for the macOS app client, is in test_background_recovery.)"""
+
 import asyncio
 
-from freefall.brain import prompt
 from freefall.brain.loop import global_shortcut, same_app
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
 
+from brain_host import as_brain_host
 from test_brain import make
 
 
@@ -14,31 +16,57 @@ def keys_down(backend):
     return [e.key for e in backend.posted if e.kind == "key_down"]
 
 
-def test_prompt_launches_apps_with_open_not_spotlight():
-    text = prompt._MAC_PROMPT
-    assert 'open "App Name"' in text
-    assert "cmd+space opens Spotlight" not in text and "cmd+tab switches apps" not in text
+def press(keys):
+    return parse_line(f"press {keys}", width=100, height=100)
 
 
-def test_background_context_names_the_mode():
-    brain, provider, *_ = make(['done "ok"\n'], background=True)
+def test_global_shortcuts_are_recognised_per_platform():
+    for keys in ("cmd+space", "cmd+tab", "cmd+shift+tab", "option+cmd+space"):
+        assert global_shortcut(press(keys), "macos"), keys
+    for keys in ("cmd+l", "space", "ctrl+space"):  # ctrl+space: an editor's completion
+        assert not global_shortcut(press(keys), "macos"), keys
+    for keys in ("win", "win+s", "win+r", "alt+tab", "alt+shift+tab", "ctrl+esc"):
+        assert global_shortcut(press(keys), "windows"), keys
+    for keys in ("ctrl+l", "alt+f4", "ctrl+space"):
+        assert not global_shortcut(press(keys), "windows"), keys
+    for keys in ("super", "super+space", "alt+tab", "alt+f2"):
+        assert global_shortcut(press(keys), "linux"), keys
+    assert not global_shortcut(press("ctrl+t"), "linux")
+    assert not global_shortcut(parse_line('type "cmd+space"', width=100, height=100), "macos")
+
+
+def test_background_refusal_on_windows_does_not_suggest_open(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    scripts = ['press alt+tab\ndone "switched"\n', 'click 10 10\ndone "ok"\n']
+    brain, provider, backend, _ = make(
+        scripts,
+        background=True,
+        platform="windows",
+        app_client=True,
+        app_response_timeout_s=0.05,
+        early_done_threshold=None,
+    )
     brain.cfg.dry_run = False
-    asyncio.run(brain.run("open Google Chrome"))
-    ctx = provider.calls[0]["messages"][1].content
-    assert "Mode: background" in ctx and 'open "App Name"' in ctx
+    asyncio.run(brain.run("switch to Notepad"))
+    ctx2 = provider.calls[1]["messages"][1].content
+    refusal = next(line for line in ctx2.splitlines() if "refused: in Background mode" in line)
+    assert "open" not in refusal.split("refused:")[1]
 
 
-def test_global_shortcuts_are_recognised():
-    assert global_shortcut(parse_line("press cmd+space", width=100, height=100))
-    assert global_shortcut(parse_line("press cmd+tab", width=100, height=100))
-    assert not global_shortcut(parse_line("press cmd+l", width=100, height=100))
-    assert not global_shortcut(parse_line("press space", width=100, height=100))
-
-
-def test_background_refuses_spotlight_and_skips_the_rest_of_the_turn():
-    scripts = ['press cmd+space\ntype "Google Chrome"\npress return\ndone "Opened Google Chrome."\n',
-               'open "Google Chrome"\ndone "Opened Google Chrome."\n']
-    brain, provider, backend, _ = make(scripts, background=True, app_response_timeout_s=0.05, early_done_threshold=None)
+def test_background_refuses_spotlight_and_skips_the_rest_of_the_turn(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    scripts = [
+        'press cmd+space\ntype "Google Chrome"\npress return\ndone "Opened Google Chrome."\n',
+        'open "Google Chrome"\ndone "Opened Google Chrome."\n',
+    ]
+    brain, provider, backend, _ = make(
+        scripts,
+        background=True,
+        platform="macos",
+        app_client=True,
+        app_response_timeout_s=0.05,
+        early_done_threshold=None,
+    )
     brain.cfg.dry_run = False
     brain.frontmost_app = lambda: "Google Chrome"
     result = asyncio.run(brain.run("Can you open up Google Chrome?"))
@@ -64,17 +92,43 @@ def test_same_app_matching():
 
 
 def test_done_after_open_is_refused_while_another_app_is_in_front():
-    scripts = ['open "Google Chrome"\ndone "Opened Google Chrome."\n',
-               'open "Google Chrome"\ndone "Opened Google Chrome."\n']
+    scripts = [
+        'open "Google Chrome"\ndone "Opened Google Chrome."\n',
+        'open "Google Chrome"\ndone "Opened Google Chrome."\n',
+    ]
     decider = FakeDecider({"risk": 0, "step_done": 0.95})  # the pixel judge alone would pass it
-    brain, provider, backend, _ = make(scripts, decider=decider, max_turns=2, app_response_timeout_s=0.05,
-                                       early_done_threshold=None)
+    brain, provider, backend, _ = make(
+        scripts, decider=decider, max_turns=2, app_response_timeout_s=0.05, early_done_threshold=None
+    )
     brain.cfg.dry_run = False
     brain.frontmost_app = lambda: "Safari"
     result = asyncio.run(brain.run("open Google Chrome"))
     assert result.status == "unverified" and result.verified_p == 0.0
     ctx2 = provider.calls[1]["messages"][1].content
     assert '"Google Chrome" is not in front (the frontmost app is "Safari")' in ctx2
+
+
+def test_background_done_after_open_is_not_checked_against_the_front_app(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    # Background opens the app without bringing it forward: the user's own app
+    # stays in front, and that must not fail the task or keep it acting.
+    decider = FakeDecider({"risk": 0, "step_done": 0.95})
+    brain, provider, backend, _ = make(
+        ['open "Google Chrome"\ndone "Opened Google Chrome."\n'],
+        decider=decider,
+        background=True,
+        platform="macos",
+        app_client=True,
+        max_turns=3,
+        app_response_timeout_s=0.05,
+        early_done_threshold=None,
+    )
+    brain.cfg.dry_run = False
+    brain.frontmost_app = lambda: "Safari"
+    result = asyncio.run(brain.run("open Google Chrome"))
+    assert result.status == "done" and result.turns == 1
+    assert len(provider.calls) == 1
+    assert brain._app_check() is None
 
 
 def test_done_after_open_passes_when_the_app_is_in_front():

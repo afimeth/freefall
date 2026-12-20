@@ -1,9 +1,10 @@
 import asyncio
 
 import httpx
+import pytest
 
 from freefall.providers import _http
-from freefall.providers.base import Message
+from freefall.providers.base import Message, ProviderError
 from freefall.providers.openai_compatible import OpenAICompatibleProvider
 
 
@@ -18,25 +19,31 @@ def collect(monkeypatch, body: str) -> list[str]:
     return asyncio.run(stream())
 
 
+def test_comments_alone_are_not_stream_data(monkeypatch):
+    with pytest.raises(ProviderError, match="sent no stream events"):
+        collect(monkeypatch, ": keepalive\n\n")
+
+
+def test_stream_can_finish_without_text(monkeypatch):
+    assert collect(monkeypatch, "data: [DONE]\n\n") == []
+    assert collect(monkeypatch, ': keepalive\n\ndata: {"usage": {"prompt_tokens": 7}}\n\n') == []
+
+
 def test_multiline_event_keeps_nested_data_and_ignores_comments(monkeypatch):
     body = (
-        'event: message\r\n'
+        "event: message\r\n"
         'data: {"choices": [\r\n'
-        ': keepalive\r\n'
+        ": keepalive\r\n"
         'data: {"delta": {"content": "hello"}}\r\n'
-        'data:]}\r\n\r\n'
-        'data: [DONE]\r\n\r\n'
+        "data:]}\r\n\r\n"
+        "data: [DONE]\r\n\r\n"
         'data: {"choices": [{"delta": {"content": "ignored"}}]}\r\n\r\n'
     )
     assert collect(monkeypatch, body) == ["hello"]
 
 
 def test_blank_line_discards_incomplete_event_and_eof_keeps_last_event(monkeypatch):
-    body = (
-        'data: {"choices":\n\n'
-        'data: {"choices":\n'
-        'data: [{"delta": {"content": "last"}}]}'
-    )
+    body = 'data: {"choices":\n\ndata: {"choices":\ndata: [{"delta": {"content": "last"}}]}'
     assert collect(monkeypatch, body) == ["last"]
 
 
@@ -44,16 +51,13 @@ def test_single_line_events_without_blank_separators(monkeypatch):
     body = (
         'data: {"choices": [{"delta": {"content": "one"}}]}\n'
         'data: {"choices": [{"delta": {"content": "two"}}]}\n'
-        'data: [DONE]\n'
+        "data: [DONE]\n"
     )
     assert collect(monkeypatch, body) == ["one", "two"]
 
 
 def test_bad_line_does_not_hide_next_complete_object(monkeypatch):
-    body = (
-        'data: not-json\n'
-        'data: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
-    )
+    body = 'data: not-json\ndata: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
     assert collect(monkeypatch, body) == ["ok"]
 
 

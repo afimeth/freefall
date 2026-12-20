@@ -3,6 +3,7 @@
 Every key here is synthetic. Bodies mimic gateways that echo the request back:
 JSON messages, plain-text bodies, query strings and auth headers.
 """
+
 import asyncio
 import json
 
@@ -55,8 +56,10 @@ def test_json_message_echoing_the_key_is_scrubbed(keys, mock):
 
 
 def test_plain_text_body_echoing_headers_and_query_is_scrubbed(keys, mock):
-    body = (f"502 Bad Gateway\nGET /v1/chat?key={GOOGLE_KEY}&alt=sse\n"
-            f"Authorization: Bearer {OR_KEY}\nx-api-key: {ODD_KEY}\n")
+    body = (
+        f"502 Bad Gateway\nGET /v1/chat?key={GOOGLE_KEY}&alt=sse\n"
+        f"Authorization: Bearer {OR_KEY}\nx-api-key: {ODD_KEY}\n"
+    )
     mock(lambda r: httpx.Response(502, content=body.encode(), headers={"content-type": "text/plain"}))
     msg = fail_with(get_provider("openrouter:x/y", Config()))
     for secret in (OR_KEY, ODD_KEY, GOOGLE_KEY):
@@ -85,10 +88,14 @@ def test_stream_error_event_is_scrubbed(keys, mock):
 
 
 def test_error_codes_survive(keys):
-    assert _http._safe_error_text(json.dumps({"error": {"message": "quota", "code": "rate_limited"}}).encode()) \
-        == "rate_limited: quota"
-    assert _http._safe_error_text(b'[{"error": {"message": "model not found", "status": "NOT_FOUND"}}]') \
-        == "NOT_FOUND: model not found"
+    assert (
+        _http._safe_error_text(json.dumps({"error": {"message": "quota", "code": "rate_limited"}}).encode())
+        == "quota (rate_limited)"
+    )
+    assert (
+        _http._safe_error_text(b'[{"error": {"message": "model not found", "status": "NOT_FOUND"}}]')
+        == "model not found (NOT_FOUND)"
+    )
 
 
 def test_redact_shapes_and_custom_key_env(monkeypatch):
@@ -121,11 +128,13 @@ def test_authorization_other_schemes_scrub_the_token_not_the_scheme(scheme):
 def test_jwt_is_scrubbed():
     # Synthetic three-segment shape, assembled at runtime (like the keys above)
     # so no literal token-shaped string sits in the source for secret scanners.
-    jwt = ".".join([
-        "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
-        "eyJ" + "zdWIiOiJ0ZXN0LXN1YmplY3QifQ",
-        "dGVzdHNpZ25hdHVyZWR1bW15",
-    ])
+    jwt = ".".join(
+        [
+            "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "eyJ" + "zdWIiOiJ0ZXN0LXN1YmplY3QifQ",
+            "dGVzdHNpZ25hdHVyZWR1bW15",
+        ]
+    )
     out = redact(f"token rejected: {jwt} retry later")
     assert jwt not in out
     assert "token rejected:" in out and "retry later" in out
@@ -137,3 +146,72 @@ def test_longest_extra_secret_wins_over_its_prefix():
     assert long not in out
     assert "4567890" not in out
     assert out == f"a {MARK} b"
+
+
+@pytest.mark.parametrize("scheme", ["CustomScheme", "Foo", "x"])
+def test_unknown_authorization_scheme_never_leaves_its_token(scheme):
+    # A scheme the scrubber does not know cannot be told apart from the token,
+    # so nothing of the value may survive (a long scheme used to be eaten
+    # itself, leaving the token plain).
+    token = "abcdef" + "1234567890" + "secret"  # synthetic, built at runtime
+    out = redact(f"upstream said Authorization: {scheme} {token} (401)")
+    assert token not in out
+    assert MARK in out
+
+
+FAKE_PASS = "-".join(["synthetic", "proxy", "pass"])  # built at runtime, not a literal credential
+
+
+@pytest.mark.parametrize(
+    "text, kept",
+    [
+        (f"InvalidProxy: socks5h://user:ab/{FAKE_PASS}@127.0.0.1:9", "socks5h://[redacted]@127.0.0.1:9"),
+        (
+            f"cannot connect to http://u:p@ss/{FAKE_PASS}@proxy.example:3128 now",
+            "http://[redacted]@proxy.example:3128 now",
+        ),
+        ("https://api.example/v1/models is fine", "https://api.example/v1/models is fine"),
+    ],
+)
+def test_url_credentials_are_scrubbed_whatever_the_password_holds(text, kept):
+    out = redact(text)
+    assert kept in out and FAKE_PASS not in out
+
+
+def test_proxy_passwords_in_use_are_scrubbed_anywhere(monkeypatch):
+    # A password from the proxy setting is hidden even outside a URL, raw or
+    # percent-decoded; nothing needs to pass it in as extra.
+    # Built at runtime from parts, so no literal looks like a credential.
+    head, tail = "synthetic", "proxy-pass"
+    raw, encoded = f"{head}/{tail}", f"{head}%2F{tail}"
+    monkeypatch.setenv("SOCKS_PROXY", "socks5://user:" + encoded + "@127.0.0.1:9")
+    out = redact(f"auth failed: {raw} and {encoded}")
+    assert tail not in out and out.count(MARK) == 2
+
+
+@pytest.mark.parametrize("unit", ["http://a/", "://", "a@", "http://u:p@h/"])
+def test_redact_stays_fast_on_long_text_without_spaces(unit):
+    # A provider can return a huge error body; the URL scrub must stay linear.
+    import time
+
+    text = unit * (200_000 // len(unit))
+    start = time.perf_counter()
+    out = redact(text)
+    assert time.perf_counter() - start < 0.2
+    assert len(out) <= len(text)
+
+
+def test_redact_scans_only_the_first_64_kb():
+    from freefall.redact import MAX_SCAN
+
+    out = redact("x" * MAX_SCAN + "tail")
+    assert len(out) == MAX_SCAN and "tail" not in out
+
+
+def test_ollama_api_key_is_scrubbed_from_provider_errors(mock, monkeypatch):
+    # public #1276, #1283: a gateway that echoes the Ollama key back.
+    odd_ollama = "-".join(["zz9ollama", "synthetic", "777"])
+    monkeypatch.setenv("OLLAMA_API_KEY", odd_ollama)
+    mock(lambda r: httpx.Response(401, json={"error": {"message": f"bad key {odd_ollama}"}}))
+    err = fail_with(get_provider("ollama:llava", Config()))
+    assert odd_ollama not in err and MARK in err

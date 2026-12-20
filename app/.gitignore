@@ -3,3 +3,4 @@ build/
 .swiftpm/
 *.xcodeproj
 Package.resolved
+.build-xcode/

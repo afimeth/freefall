@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 import certifi
 from websockets.asyncio.client import connect
 
+from ..config import ws_proxy
 from .base import ProviderError, StreamTiming
 from .openai_responses import image_part
 
@@ -31,21 +32,16 @@ class OpenAIRealtime:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
 
-    async def stream(
-        self, messages, *, images=(), tools=(), max_tokens=800, audio=None
-    ):
+    async def stream(self, messages, *, images=(), tools=(), max_tokens=800, audio=None):
         """Supply a finite async iterable of PCM chunks via audio to stream an utterance."""
         self.timing = StreamTiming()
         key = self.api_key or os.environ["OPENAI_API_KEY"]
-        url = (
-            self.base_url.replace("https://", "wss://", 1)
-            + "/realtime?"
-            + urlencode({"model": self.model})
-        )
+        url = self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
         async with connect(
             url,
             ssl=ssl.create_default_context(cafile=certifi.where()),
             additional_headers={"Authorization": f"Bearer {key}"},
+            proxy=ws_proxy(url),
         ) as ws:
             self.timing.mark_headers()
 
@@ -65,9 +61,7 @@ class OpenAIRealtime:
             }
             if tools:
                 session["tools"] = [{"type": "function", **asdict(t)} for t in tools]
-            instructions = [
-                m.content for m in messages if m.role in ("system", "developer")
-            ]
+            instructions = [m.content for m in messages if m.role in ("system", "developer")]
             if instructions:
                 session["instructions"] = "\n".join(instructions)
             await send("session.update", session=session)
@@ -105,7 +99,12 @@ class OpenAIRealtime:
                 await send("input_audio_buffer.commit")
             await send("response.create")
             while True:
-                event = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
+                # asyncio.timeout around the read only (never the yield), not
+                # wait_for: on Python 3.11 wait_for drops a cancel that lands
+                # as a message arrives.
+                async with asyncio.timeout(60):
+                    raw = await ws.recv()
+                event = json.loads(raw)
                 if event["type"] == "response.output_text.delta":
                     self.timing.mark_token()
                     yield event["delta"]

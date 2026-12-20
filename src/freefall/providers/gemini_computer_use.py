@@ -8,6 +8,7 @@ Freefall line commands as each action arrives.
 Unknown or unsupported actions (and blocked/unconfirmed safety decisions)
 become `say "..."` lines and are never silently dropped.
 """
+
 from __future__ import annotations
 
 import math
@@ -17,7 +18,9 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
+from .gemini import output_budget
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .gemini import _drop_thinking_for_retry, default_thinking
 
 DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -125,7 +128,9 @@ def normalize_gemini_key(raw: str) -> str | None:
     return "backspace" if sys.platform == "win32" and key == "delete" else key
 
 
-def _extract_xy(args: Mapping[str, Any], width: int, height: int, x_key: str = "x", y_key: str = "y") -> tuple[int, int] | None:
+def _extract_xy(
+    args: Mapping[str, Any], width: int, height: int, x_key: str = "x", y_key: str = "y"
+) -> tuple[int, int] | None:
     if x_key not in args or y_key not in args:
         return None
     try:
@@ -389,7 +394,9 @@ def build_payload(
         ]
         request_tools.append({"functionDeclarations": decls})
 
-    gen_cfg: dict[str, Any] = {"maxOutputTokens": max_tokens}
+    # Thinking counts against maxOutputTokens (providers/gemini.output_budget).
+    level = {"thinkingLevel": thinking_level} if thinking_level else None
+    gen_cfg: dict[str, Any] = {"maxOutputTokens": output_budget(max_tokens, level)}
     if thinking_level:
         gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
 
@@ -421,7 +428,7 @@ class GeminiComputerUseProvider:
         default_height: int = 800,
         excluded_predefined_functions: Sequence[str] = (),
         enable_prompt_injection_detection: bool | None = None,
-        thinking_level: str | None = None,
+        thinking_level: str | None = "auto",
         require_confirmation_blocks: bool = True,
     ) -> None:
         self.model = (model or DEFAULT_MODEL).removeprefix("models/")
@@ -433,7 +440,11 @@ class GeminiComputerUseProvider:
         self.default_height = default_height
         self.excluded_predefined_functions = tuple(excluded_predefined_functions)
         self.enable_prompt_injection_detection = enable_prompt_injection_detection
-        self.thinking_level = thinking_level
+        if thinking_level == "auto":
+            default = default_thinking(self.model)
+            self.thinking_level: str | None = default.get("thinkingLevel") if default else None
+        else:
+            self.thinking_level = thinking_level
         self.require_confirmation_blocks = require_confirmation_blocks
         self.timing = StreamTiming()
 
@@ -448,11 +459,12 @@ class GeminiComputerUseProvider:
         if not self._key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
 
-        self.timing = StreamTiming()
         width = images[-1].width if images else self.default_width
         height = images[-1].height if images else self.default_height
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
+
+        self.timing = StreamTiming()
         payload = build_payload(
             messages,
             images,
@@ -463,66 +475,90 @@ class GeminiComputerUseProvider:
             enable_prompt_injection_detection=self.enable_prompt_injection_detection,
             thinking_level=self.thinking_level,
         )
+        retried = False
+        while True:
+            text_buffer: list[str] = []
+            yielded = False
 
-        text_buffer: list[str] = []
+            # This attempt's buffer, bound here: each retry gets a new one.
+            def flush_text_buffer(buf: list[str] = text_buffer) -> str | None:
+                if not buf:
+                    return None
+                combined = "".join(buf).strip()
+                buf.clear()
+                if not combined:
+                    return None
+                return format_say(combined) + "\n"
 
-        def flush_text_buffer() -> str | None:
-            if not text_buffer:
-                return None
-            combined = "".join(text_buffer).strip()
-            text_buffer.clear()
-            if not combined:
-                return None
-            return format_say(combined) + "\n"
+            try:
+                async for event in sse_json(
+                    url,
+                    headers=headers,
+                    payload=payload,
+                    timing=self.timing,
+                    base_url=self.base_url,
+                    model_spec=self.name,
+                ):
+                    if "error" in event:
+                        status = event["error"].get("status") or event["error"].get("code") or "unknown"
+                        raise ProviderError(f"Gemini Computer Use error: {status}")
 
-        async for event in sse_json(url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url):
-            if "error" in event:
-                status = event["error"].get("status") or event["error"].get("code") or "unknown"
-                raise ProviderError(f"Gemini Computer Use error: {status}")
+                    usage = event.get("usageMetadata")
+                    if isinstance(usage, Mapping):
+                        if usage.get("promptTokenCount") is not None:
+                            self.timing.input_tokens = usage.get("promptTokenCount")
+                        if usage.get("candidatesTokenCount") is not None:
+                            self.timing.output_tokens = usage.get("candidatesTokenCount")
 
-            usage = event.get("usageMetadata")
-            if isinstance(usage, Mapping):
-                if usage.get("promptTokenCount") is not None:
-                    self.timing.input_tokens = usage.get("promptTokenCount")
-                if usage.get("candidatesTokenCount") is not None:
-                    self.timing.output_tokens = usage.get("candidatesTokenCount")
+                    for cand in event.get("candidates", ()):
+                        parts = cand.get("content", {}).get("parts", ())
+                        for part in parts:
+                            if part.get("thought"):
+                                continue
+                            fc = part.get("functionCall") or part.get("function_call")
+                            if isinstance(fc, Mapping):
+                                pending = flush_text_buffer()
+                                if pending is not None:
+                                    self.timing.mark_token()
+                                    yielded = True
+                                    yield pending
+                                lines = action_to_lines(
+                                    str(fc.get("name", "")),
+                                    fc.get("args"),
+                                    width=width,
+                                    height=height,
+                                    require_confirmation_blocks=self.require_confirmation_blocks,
+                                )
+                                for line in lines:
+                                    self.timing.mark_token()
+                                    yielded = True
+                                    yield line + "\n"
+                                continue
+                            text = part.get("text")
+                            if isinstance(text, str) and text:
+                                text_buffer.append(text)
+                                if "\n" in text:
+                                    pending = flush_text_buffer()
+                                    if pending is not None:
+                                        self.timing.mark_token()
+                                        yielded = True
+                                        yield pending
+            except ProviderError as exc:
+                if not yielded and _drop_thinking_for_retry(payload, exc):
+                    retried = True
+                    self.timing = StreamTiming()
+                    continue
+                raise
 
-            for cand in event.get("candidates", ()):
-                parts = cand.get("content", {}).get("parts", ())
-                for part in parts:
-                    if part.get("thought"):
-                        continue
-                    fc = part.get("functionCall") or part.get("function_call")
-                    if isinstance(fc, Mapping):
-                        pending = flush_text_buffer()
-                        if pending is not None:
-                            self.timing.mark_token()
-                            yield pending
-                        lines = action_to_lines(
-                            str(fc.get("name", "")),
-                            fc.get("args"),
-                            width=width,
-                            height=height,
-                            require_confirmation_blocks=self.require_confirmation_blocks,
-                        )
-                        for line in lines:
-                            self.timing.mark_token()
-                            yield line + "\n"
-                        continue
-                    text = part.get("text")
-                    if isinstance(text, str) and text:
-                        text_buffer.append(text)
-                        if "\n" in text:
-                            pending = flush_text_buffer()
-                            if pending is not None:
-                                self.timing.mark_token()
-                                yield pending
-
-        pending = flush_text_buffer()
-        if pending is not None:
-            self.timing.mark_token()
-            yield pending
-        self.timing.mark_done()
+            pending = flush_text_buffer()
+            if pending is not None:
+                self.timing.mark_token()
+                yielded = True
+                yield pending
+            if retried and yielded:
+                self.thinking_level = None
+            self.timing.mark_done()
+            return
 
 
 def create(model: str, config: Any) -> GeminiComputerUseProvider:

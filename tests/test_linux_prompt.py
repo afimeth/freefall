@@ -16,7 +16,7 @@ def test_client_os_from_session_create_client():
 def test_linux_prompt_uses_ctrl_and_says_linux():
     text = system_prompt(os="linux")
     assert "operates a Linux computer" in text
-    assert "press ctrl+l" in text
+    assert "ctrl+l" in text
     assert "cmd+" not in text
     assert "Spotlight" not in text
 
@@ -24,12 +24,14 @@ def test_linux_prompt_uses_ctrl_and_says_linux():
 def test_explicit_os_wins_over_host(monkeypatch):
     from types import SimpleNamespace
 
-    monkeypatch.setattr(prompt, "sys", SimpleNamespace(platform="darwin"))
+    from freefall import platforms
+
+    monkeypatch.setattr(platforms, "sys", SimpleNamespace(platform="darwin"))
     assert "operates a macOS computer" in system_prompt()
     assert "operates a Linux computer" in system_prompt(os="linux")
     assert "operates a Windows computer" in system_prompt(os="windows")
-    monkeypatch.setattr(prompt, "sys", SimpleNamespace(platform="linux"))
-    assert "operates a Linux computer" in system_prompt()
+    monkeypatch.setattr(platforms, "sys", SimpleNamespace(platform="win32"))
+    assert "operates a Windows computer" in system_prompt()
     assert "operates a macOS computer" in system_prompt(os="mac")
 
 

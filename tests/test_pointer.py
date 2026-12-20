@@ -31,6 +31,15 @@ from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.server.session import Session
 from freefall.types import Frame
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
+
 
 W, H = 400, 300
 APP = (100, 80, 300, 220)  # the target app's window in frame px; black elsewhere
@@ -57,10 +66,13 @@ def pack(kind, **fields):
 
 
 SERVER_CONFIG = dict(
-    protocol_version=106, control_hz=30,
+    protocol_version=106,
+    control_hz=30,
     image_schedule=dict(request_stride=4, images_per_request=1, image_stride=1, image_on_every_capture=True),
     play=dict(button_threshold=0.5, cursor_deadzone=0.0, scroll_threshold=0.5, scroll_gain=1.0),
-    combine=dict(name="play_steps", numbers={}), model="dexter-1-0.8b", allowed_features=[],
+    combine=dict(name="play_steps", numbers={}),
+    model="dexter-1-0.8b",
+    allowed_features=[],
 )
 
 
@@ -71,9 +83,9 @@ def rows(x, y, left=(0, 0, 0, 0), right=0, scroll=0):
 class FakeDexter:
     """Speaks protocol 106. Answers each requested obs with the next scripted step."""
 
-    def __init__(self, steps, capture=Rect(50, 40, 300, 220)):
+    def __init__(self, steps, capture=None):
         self.steps = list(steps)
-        self.capture = capture
+        self.capture = capture if capture is not None else Rect(50, 40, 300, 220)
         self.seen = []  # (type, detail)
         self.obs_sizes = set()
 
@@ -98,8 +110,13 @@ class FakeDexter:
                 await ws.send(pack("obs_ack", session_id=raw["session_id"], frame_id=raw["frame_id"]))
                 if raw["request"] and self.steps:
                     step_rows, status = self.steps.pop(0)
-                    msg = dict(session_id=raw["session_id"], rows=step_rows, first_frame_id=raw["frame_id"] + 2,
-                               read_frame_id=raw["frame_id"], inference_ms=12.5)
+                    msg = dict(
+                        session_id=raw["session_id"],
+                        rows=step_rows,
+                        first_frame_id=raw["frame_id"] + 2,
+                        read_frame_id=raw["frame_id"],
+                        inference_ms=12.5,
+                    )
                     if status:
                         msg["step_status"] = status
                     await ws.send(pack("actions", **msg))
@@ -122,8 +139,9 @@ async def run_pointer(steps, *, guard=None, jpeg=None, dispatch_ok=True, **kw):
 
     async with dexter(steps) as (fake, connect):
         p = DexterPointer("ws://127.0.0.1:8770/ws", guard=guard, max_seconds=3, connect=connect)
-        result = await p.point('Click the "Search" button', frames=ring_with(jpeg or masked_jpeg()),
-                               dispatch=dispatch, **kw)
+        result = await p.point(
+            'Click the "Search" button', frames=ring_with(jpeg or masked_jpeg()), dispatch=dispatch, **kw
+        )
     return result, lines, fake
 
 
@@ -140,6 +158,8 @@ def test_decode_rejects_malformed_server_messages():
         {**good, "rows": [[float("nan"), 0.5, 0, 0, 0]]},
         {**good, "first_frame_id": 1},
         {**good, "step_status": "maybe"},
+        {**good, "step_status": ["complete"]},
+        {**good, "step_status": {"complete": True}},
         {**good, "session_id": "../x"},
         {**good, "rows": [[True, 0.5, 0, 0, 0]]},
     ):
@@ -220,6 +240,26 @@ def test_pointer_streams_masked_capture_and_maps_steps_to_lines():
     assert [o["frame_id"] for o in obs] == sorted({o["frame_id"] for o in obs})
 
 
+def test_pointer_times_out_without_the_last_command_ack(monkeypatch):
+    monkeypatch.setattr("freefall.point.dexter.STEP_TIMEOUT_S", 0.01)
+    steps = [(rows(0.5, 0.5, left=(1, 0, 0, 0)), None), (rows(0.5, 0.5), "complete")]
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        await asyncio.Future()
+
+    async def go():
+        async with dexter(steps) as (fake, connect):
+            p = DexterPointer("ws://127.0.0.1:8770/ws", max_seconds=3, connect=connect)
+            return await p.point("Click Search", frames=ring_with(masked_jpeg()), dispatch=dispatch)
+
+    result = asyncio.run(go())
+    assert lines == ["click 200 150"]
+    assert result.steps == 2 and result.status == "timeout"
+    assert "acknowledgement" in result.detail
+
+
 def test_dry_run_stops_after_the_first_press():
     steps = [(rows(0.2, 0.2), None), (rows(0.2, 0.2, left=(1, 0, 1, 0)), None)] + [(rows(0.2, 0.2), None)] * 20
     result, lines, _ = asyncio.run(run_pointer(steps, stop_after_press=True))
@@ -230,8 +270,9 @@ def test_dry_run_stops_after_the_first_press():
 def test_frame_guard_refuses_before_anything_is_sent():
     box = box_around([(APP[0], APP[1], APP[2] - APP[0], APP[3] - APP[1])], 0, 0)
     guard = guard_for(Config(pointer_guard_box=",".join(map(str, box))))
-    result, lines, fake = asyncio.run(run_pointer([(rows(0.5, 0.5), "complete")], guard=guard,
-                                                  jpeg=masked_jpeg(outside=True)))
+    result, lines, fake = asyncio.run(
+        run_pointer([(rows(0.5, 0.5), "complete")], guard=guard, jpeg=masked_jpeg(outside=True))
+    )
     assert result.status == "error" and "frame guard" in result.detail
     assert fake.seen == [] and lines == []  # no connection, no frame
     ok, _, fake = asyncio.run(run_pointer([(rows(0.5, 0.5), "complete")], guard=guard))
@@ -315,9 +356,18 @@ def brain_with(pointer, script):
     backend = DryRunBackend()
     decider = FakeDecider({"risk": 0, "step_done": 0.9})
     provider = FakeProvider(script=script)
-    brain = Brain(provider=provider, decider=decider, ring=ring, executor=Executor(backend, clock, ks),
-                  gate=SafetyGate(decider), clock=clock, killswitch=ks, config=BrainConfig(max_turns=2),
-                  printer=lambda m: None, pointer=pointer)
+    brain = Brain(
+        provider=provider,
+        decider=decider,
+        ring=ring,
+        executor=Executor(backend, clock, ks),
+        gate=SafetyGate(decider, platform="macos"),
+        clock=clock,
+        killswitch=ks,
+        config=BrainConfig(max_turns=2),
+        printer=lambda m: None,
+        pointer=pointer,
+    )
     return brain, backend, provider
 
 
@@ -365,8 +415,9 @@ def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
         hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
         with socket_dir() as tmp:
             async with ws_connection(hub.websocket, tmp + "/ws") as ws:
-                await send(ws, "session.create", mode="background", modes=["dry-run", "background"],
-                           target_app="FixtureApp")
+                await send(
+                    ws, "session.create", mode="background", modes=["dry-run", "background"], target_app="FixtureApp"
+                )
                 async with asyncio.timeout(3):
                     while json.loads(await ws.recv())["type"] != "session.created":
                         pass
@@ -390,8 +441,11 @@ def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
                         elif event["type"] == "computer.commands":
                             item = data["cmds"][0]
                             sent.append((item["line"], item["mode"], item.get("target")))
-                            await send(ws, "computer.command.results",
-                                       results=[dict(cmd_id=item["cmd_id"], at=1, ok=True, error="")])
+                            await send(
+                                ws,
+                                "computer.command.results",
+                                results=[dict(cmd_id=item["cmd_id"], at=1, ok=True, error="")],
+                            )
                 return await work, sent, safety
 
     confirmed, sent, safety = asyncio.run(run())
@@ -557,3 +611,37 @@ def test_mcp_point_tool_quotes_the_instruction():
     parsed = parse_line(args["lines"][0])
     assert parsed.verb == "point" and parsed.args["text"] == 'Click "Apply" \\ now'
     assert json.dumps(args)  # plain data over the control channel
+
+
+@pytest.mark.parametrize(
+    "url, proxy",
+    [("ws://127.0.0.1:8770/ws", None), ("ws://[::1]:8770/ws", None), ("wss://gpu.example.net/ws", True)],
+)
+def test_a_remote_dexter_server_goes_through_the_system_proxy(monkeypatch, url, proxy):
+    import websockets.asyncio.client
+
+    seen = {}
+
+    async def connect(uri, **kwargs):
+        seen.update(kwargs, uri=uri)
+
+    monkeypatch.setattr(websockets.asyncio.client, "connect", connect)
+    asyncio.run(DexterPointer(url)._open())
+    assert seen["uri"] == url and seen["proxy"] is proxy
+
+
+@pytest.mark.parametrize(
+    "proxy_url, error",
+    [
+        ("http://alice:s3cret@[::1]:1", "ConnectionRefusedError"),  # nothing listening
+        ("ftp://alice:s3cret@[::1]:1", "InvalidProxy"),  # a scheme websockets cannot use
+    ],
+)
+def test_a_bad_system_proxy_fails_cleanly_without_echoing_it(monkeypatch, proxy_url, error):
+    for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY", "http_proxy", "HTTP_PROXY", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    with pytest.raises(PointerError) as err:
+        asyncio.run(probe("wss://gpu.example.net/ws", key="k", timeout=5.0))
+    assert str(err.value) == f"cannot reach wss://gpu.example.net/ws ({error})"
+    assert "s3cret" not in str(err.value) and "alice" not in str(err.value)

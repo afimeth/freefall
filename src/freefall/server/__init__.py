@@ -10,8 +10,12 @@ user profile's ACLs, and every request must carry that token.
 """
 
 import asyncio
+import functools
+import hashlib
 import hmac
+import itertools
 import json
+import logging
 import os
 import secrets
 import struct
@@ -21,10 +25,10 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
 from . import auth
-from .dispatch import DryRunOnly
+from .dispatch import DryRunOnly, MissingKey
 from .fleet import Fleet
 from .session import Session
 
@@ -46,20 +50,98 @@ def socket_path(port):
     return directory / f"control-{port}.sock"
 
 
+# The app that starts this brain puts a fresh random token here (public
+# #958). Read once and removed from the environment, so programs the brain
+# starts never inherit it; never logged, never written anywhere.
+OWNER_TOKEN_ENV = "FREEFALL_OWNER_TOKEN"
+
+# The token itself never crosses the socket. The app sends a fresh nonce and
+# HMAC(token, APP_ROLE + nonce); the brain answers HMAC(token, BRAIN_ROLE +
+# nonce) in session.created. Each side proves it holds the token, and the
+# two labels keep one side's proof from being replayed as the other's.
+OWNER_APP_ROLE = b"freefall owner app\n"
+OWNER_BRAIN_ROLE = b"freefall owner brain\n"
+
+
+def take_owner_token() -> str | None:
+    token = os.environ.pop(OWNER_TOKEN_ENV, None)
+    return token if token and len(token) >= 32 else None
+
+
+def owner_proof(token: str, role: bytes, nonce: str) -> str:
+    return hmac.new(token.encode(), role + nonce.encode(), hashlib.sha256).hexdigest()
+
+
+def _valid_nonce(nonce) -> bool:
+    return isinstance(nonce, str) and 32 <= len(nonce) <= 128 and nonce.isascii() and nonce.isalnum()
+
+
+# Task ids stay numeric and fit a JSON safe integer, but each brain process
+# starts in its own block: a random 35-bit prefix times the block size. A
+# reconnect keeps counting from the same Hub, while an id from before a brain
+# restart never names a newer task (public #1159). Hubs in one process get
+# successive blocks so their ids cannot collide either.
+_TASK_ID_BLOCK = 100_000
+_TASK_ID_PREFIX_BITS = 35  # max id ~3.4e15, below 2**53
+_PROCESS_TASK_BASE = secrets.randbelow(1 << _TASK_ID_PREFIX_BITS) * _TASK_ID_BLOCK
+_HUB_TASK_BLOCKS = itertools.count()
+
+
+def _task_id_start() -> int:
+    # +1: never 0, even when the random prefix is 0 (code reads a task id 0 as no task).
+    return _PROCESS_TASK_BASE + next(_HUB_TASK_BLOCKS) * _TASK_ID_BLOCK + 1
+
+
 class Hub:
-    def __init__(self, cfg, decider=None):
+    def __init__(self, cfg, decider=None, owner_token=None):
         self.cfg = cfg
         self.sessions = set()
         self.fleet = Fleet(cfg, decider=decider)
         self.auth = auth.Authenticator(cfg)
+        # A session that proves this token in session.create is the app that
+        # started the brain: it may set the user's settings (Drive,
+        # confirmations, the Live provider). A brain started with a token
+        # serves that app only; a brain started by hand (no token) serves any
+        # local client, and those can only make settings stricter.
+        self._owner_token = owner_token
+        # Task ids for every session of this brain: a reconnect starts a new
+        # session but never reuses an id, so an MCP client polling an id from
+        # before it gets "unknown task", not a newer task (public #1039). The
+        # starting block is per process, so a task id from before a brain
+        # restart cannot name a task of the new process either (public #1159).
+        self.task_ids = functools.partial(next, itertools.count(_task_id_start()))
+        self._nonces = set()  # owner nonces already used: a proof is good once
+        self._control_tasks: set[asyncio.Task] = set()  # control requests in flight
+
+    @property
+    def owner_only(self) -> bool:
+        return self._owner_token is not None
+
+    def owner_proof(self, data) -> str | None:
+        """The brain's answer when `data` proves the owner token, else None.
+        Pops the owner fields so nothing after this sees them."""
+        nonce = data.pop("owner_nonce", None)
+        presented = data.pop("owner_proof", None)
+        data.pop("owner_token", None)  # the old form: the raw token is no longer accepted
+        token = self._owner_token
+        if token is None or not _valid_nonce(nonce) or not isinstance(presented, str) or nonce in self._nonces:
+            return None
+        if not hmac.compare_digest(presented.encode(), owner_proof(token, OWNER_APP_ROLE, nonce).encode()):
+            return None
+        self._nonces.add(nonce)
+        return owner_proof(token, OWNER_BRAIN_ROLE, nonce)
+
+    def is_owner(self, data) -> bool:
+        return self.owner_proof(data) is not None
 
     async def websocket(self, ws):
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
-        s = Session(self.cfg, ws)
+        s = Session(self.cfg, ws, task_ids=self.task_ids)
         try:
-            raw = await asyncio.wait_for(ws.recv(), 10)
+            async with asyncio.timeout(10):
+                raw = await ws.recv()
             if not isinstance(raw, str):
                 raise ValueError
             first = json.loads(raw)
@@ -79,6 +161,14 @@ class Hub:
                 # A token was checked for a machine: that client must join as it.
                 await ws.close(1008, "an authenticated client must send fleet")
                 return
+            proof = self.owner_proof(first["data"])  # pops the owner fields before anything sees the data
+            if proof is None and self.owner_only and fleet is None:
+                # The app's brain: another local process or user gets no
+                # session, so no planning on the user's keys and no notes.
+                await ws.close(1008, "this brain serves only the app that started it")
+                return
+            s.owner = proof is not None
+            s.owner_proof = proof
             await s.create(first["data"])
             self.sessions.add(s)
             if s.fleet_machine:
@@ -88,6 +178,8 @@ class Hub:
                     await s.receive(msg)
                 except DryRunOnly as exc:
                     await s.emit("error", code="dry_run_only", message=str(exc))
+                except MissingKey as exc:
+                    await s.emit("error", code="missing_key", message=str(exc))
                 except (
                     ValueError,
                     TypeError,
@@ -114,42 +206,62 @@ class Hub:
             await s.close()
 
     async def control(self, reader, writer, *, token=None):
+        # Tracked so a brain shutdown can cancel it (cancel_control).
+        task = asyncio.current_task()
+        self._control_tasks.add(task)
         try:
-            req = json.loads(await asyncio.wait_for(reader.readline(), 5))
-            if token is not None:  # Windows loopback port: anyone local can connect
-                presented = req.pop("token", None) if isinstance(req, dict) else None
-                if not isinstance(presented, str) or not hmac.compare_digest(presented, token):
-                    raise ValueError("unauthorized")
-            if not isinstance(req, dict):
-                raise ValueError("invalid request")
-            machine = req.pop("machine", None)
-            if req.get("op") == "fleet_list":
-                result = {"value": dict(machine=self.cfg.fleet.machine or None,
-                                        configured=sorted(set(self.cfg.fleet.tokens) | {self.cfg.fleet.machine} - {""}),
-                                        members=sorted(self.fleet.members), screens=self.fleet.roster())}
-            elif machine is not None:
-                # Fleet mode: control requests name the machine they are for.
-                target = self.fleet.members.get(machine) if isinstance(machine, str) else None
-                if target is None:
-                    raise ValueError("fleet_unknown_machine: no connected machine by that name")
-                if req.get("op") in ("observe", "run_task", "act"):
-                    await self.fleet.router.focus(target)
-                result = {"value": await target.call(**req)}
-            elif not self.sessions:
-                result = {"offline": True}
-            elif len(self.sessions) > 1:
-                raise ValueError("connect only one app for MCP control (or name the machine in fleet mode)")
-            else:
-                result = {"value": await next(iter(self.sessions)).call(**req)}
-        except ValueError as exc:
-            result = {"error": str(exc)}
-        except Exception:
-            result = {"error": "control request failed"}
-        try:
+            try:
+                async with asyncio.timeout(5):
+                    line = await reader.readline()
+                req = json.loads(line)
+                if token is not None:  # Windows loopback port: anyone local can connect
+                    presented = req.pop("token", None) if isinstance(req, dict) else None
+                    if not isinstance(presented, str) or not hmac.compare_digest(presented, token):
+                        raise ValueError("unauthorized")
+                if not isinstance(req, dict):
+                    raise ValueError("invalid request")
+                machine = req.pop("machine", None)
+                if req.get("op") == "fleet_list":
+                    result = {"value": dict(machine=self.cfg.fleet.machine or None,
+                                            configured=sorted(set(self.cfg.fleet.tokens) | {self.cfg.fleet.machine} - {""}),
+                                            members=sorted(self.fleet.members), screens=self.fleet.roster())}
+                elif machine is not None:
+                    # Fleet mode: control requests name the machine they are for.
+                    target = self.fleet.members.get(machine) if isinstance(machine, str) else None
+                    if target is None:
+                        raise ValueError("fleet_unknown_machine: no connected machine by that name")
+                    if req.get("op") in ("observe", "run_task", "act"):
+                        await self.fleet.router.focus(target)
+                    result = {"value": await target.call(**req)}
+                elif not self.sessions:
+                    result = {"offline": True}
+                elif len(self.sessions) > 1:
+                    hint = " (or name the machine in fleet mode)" if self.fleet.members else ""
+                    raise ValueError(f"connect only one app for MCP control{hint}")
+                else:
+                    result = {"value": await next(iter(self.sessions)).call(**req)}
+            except ValueError as exc:
+                result = {"error": str(exc)}
+            except Exception:
+                result = {"error": "control request failed"}
             writer.write(json.dumps(result).encode() + b"\n")
             await writer.drain()
         finally:
+            # Also on cancellation, which propagates: nothing is answered then.
+            self._control_tasks.discard(task)
             writer.close()
+
+    async def cancel_control(self) -> None:
+        """Brain shutdown: cancel the control requests still running and wait
+        for them to end. Without this, closing the control server waits for
+        each one (Python 3.12 waits for open connections), so a request that
+        waits on the app (observe before the first frame) held the shutdown
+        for seconds before the app sessions closed (public #974)."""
+        tasks = [t for t in self._control_tasks if t is not asyncio.current_task() and not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class _WindowsControl:
@@ -171,9 +283,7 @@ class _WindowsControl:
 
 async def _start_windows_control(hub, path):
     token = secrets.token_hex(32)
-    server = await asyncio.start_server(
-        lambda r, w: hub.control(r, w, token=token), "127.0.0.1", 0, limit=256 << 10
-    )
+    server = await asyncio.start_server(lambda r, w: hub.control(r, w, token=token), "127.0.0.1", 0, limit=256 << 10)
     path = Path(path)
     tmp = None
     try:
@@ -191,6 +301,29 @@ async def _start_windows_control(hub, path):
     return _WindowsControl(server, path)
 
 
+class _ProbeFilter(logging.Filter):
+    """Drop websockets' "opening handshake failed" traceback when the peer was
+    only checking the port: the macOS app connects and closes to see whether a
+    brain is listening, and plain HTTP clients send `Connection: close`. Any
+    other handshake failure keeps its traceback."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.getMessage() != "opening handshake failed" or not record.exc_info:
+            return True
+        exc = record.exc_info[1]
+        probe = isinstance(exc, InvalidUpgrade) or (
+            isinstance(exc, InvalidMessage) and isinstance(exc.__cause__, EOFError)
+        )
+        return not probe
+
+
+def ws_logger() -> logging.Logger:
+    log = logging.getLogger("freefall.server.ws")
+    if not any(isinstance(f, _ProbeFilter) for f in log.filters):
+        log.addFilter(_ProbeFilter())
+    return log
+
+
 def fleet_address(cfg, override=None):
     """(host, port) of the fleet listener, None when it is off, or ValueError."""
     value = override or cfg.fleet.listen
@@ -198,19 +331,24 @@ def fleet_address(cfg, override=None):
 
 
 async def serve(host, port, cfg, fleet_listen=None):
-    hub = Hub(cfg)
+    hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
     fleet_at = fleet_address(cfg, fleet_listen)
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(listen(hub.websocket, host, port, max_size=8 << 20, origins=[None],
-                                               process_request=hub.auth.loopback))
+                                               logger=ws_logger(), process_request=hub.auth.loopback))
         if fleet_at is not None:
             # Token-only: every upgrade is checked in process_request before any JSON is read.
             await stack.enter_async_context(listen(hub.websocket, fleet_at[0], fleet_at[1], max_size=8 << 20,
-                                                   origins=[None], process_request=hub.auth.fleet))
+                                                   origins=[None], logger=ws_logger(),
+                                                   process_request=hub.auth.fleet))
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:
             control = await asyncio.start_unix_server(hub.control, path)
         async with control:
-            await asyncio.Future()
+            try:
+                await asyncio.Future()
+            finally:
+                # Before the control server closes: it would wait for them.
+                await hub.cancel_control()

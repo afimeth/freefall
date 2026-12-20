@@ -5,6 +5,7 @@
   5K display costs about the same as a 1280 px one.
 - mss: portable fallback (CGWindowListCreateImage on macOS). Scales on CPU.
 """
+
 from __future__ import annotations
 
 import sys
@@ -63,8 +64,10 @@ class SCKBackend:
         import ScreenCaptureKit as SCK
 
         content, error = _wait(
-            lambda h: SCK.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
-                False, True, h
+            lambda h: (
+                SCK.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
+                    False, True, h
+                )
             )
         )
         if content is None:
@@ -126,7 +129,12 @@ class MSSBackend:
         }
         with self._mss() as sct:
             shot = sct.grab(region)
-        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        # ScreenShot.bgra copies the whole buffer. Pillow can read raw directly
+        # and still give us an independent RGB image.
+        pixels = getattr(shot, "raw", None)
+        if pixels is None:
+            pixels = shot.bgra
+        img = Image.frombytes("RGB", shot.size, pixels, "raw", "BGRX")
         return downscale(img, max_edge)
 
 

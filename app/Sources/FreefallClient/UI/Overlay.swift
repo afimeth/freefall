@@ -28,8 +28,24 @@ final class OverlayPanel: NSPanel {
     override var ignoresMouseEvents: Bool {
         didSet { OwnWindows.set(windowNumber, ignoresMouseEvents: ignoresMouseEvents) }
     }
-    override var canBecomeKey: Bool { true }  // Return / Esc on the confirmation pill
+    override var canBecomeKey: Bool { true }  // Esc on the confirmation pill
     override var canBecomeMain: Bool { false }
+
+    /// Input Freefall posted itself never reaches the pill: the agent cannot
+    /// answer its own question.
+    override func sendEvent(_ event: NSEvent) {
+        if Self.dropsInjected(event.type, event.cgEvent) { return }
+        super.sendEvent(event)
+    }
+
+    static let inputTypes: Set<NSEvent.EventType> = [
+        .keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+        .otherMouseDown, .otherMouseUp,
+    ]
+
+    static func dropsInjected(_ type: NSEvent.EventType, _ event: CGEvent?) -> Bool {
+        inputTypes.contains(type) && InjectedInput.isOurs(event)
+    }
 }
 
 struct PillFrameKey: PreferenceKey {
@@ -191,7 +207,7 @@ struct PillContent: View {
         Group {
             if let c = model.confirm {
                 ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total, hovering: c.hoverStart != nil,
-                            onApprove: { model.answerConfirm(true) }, onCancel: { model.answerConfirm(false) })
+                            onApprove: { model.answerConfirm(true, source: $0) }, onCancel: { model.answerConfirm(false) })
                     .onHover { model.hoverConfirm($0) }
             } else if model.state != .idle && !model.labelText.isEmpty {
                 LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })
@@ -204,6 +220,8 @@ struct PillContent: View {
 /// Owns the overlay windows and steps the model at 60 Hz.
 public final class OverlayController {
     public let model: BuddyModel
+    /// The drawing layer: shapes, ink and the answer card (DrawOverlay.swift).
+    public let drawing = DrawOverlayController()
     var panels: [OverlayPanel] = []
     var timer: Timer?
     var observer: NSObjectProtocol?
@@ -213,6 +231,7 @@ public final class OverlayController {
     }
 
     public func show() {
+        drawing.show()
         rebuild()
         timer?.invalidate()
         let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.step() }
@@ -221,7 +240,10 @@ public final class OverlayController {
         if observer == nil {
             observer = NotificationCenter.default.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-            ) { [weak self] _ in self?.rebuild() }
+            ) { [weak self] _ in
+                self?.drawing.rebuild()
+                self?.rebuild()
+            }
         }
     }
 
@@ -230,6 +252,7 @@ public final class OverlayController {
         timer = nil
         panels.forEach { $0.orderOut(nil) }
         OwnWindows.setTakingClicks([])
+        drawing.hide()
     }
 
     /// Let the model see Freefall: include the overlay in screen capture.
@@ -265,6 +288,7 @@ public final class OverlayController {
     func step() {
         let pointer = Displays.pointer
         model.advance(pointer: pointer)
+        drawing.step(pointer: pointer, now: model.pose.time)
         // Clicks pass through except over a pill.
         let pill = model.pillRect?.insetBy(dx: -2, dy: -2)
         // The pill takes clicks once the pointer reaches it, so drive mode

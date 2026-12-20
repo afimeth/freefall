@@ -12,6 +12,7 @@ A hold is never sent as a raw button press. It is remembered and sent as one
 `drag X1 Y1 X2 Y2` when Dexter lets go (or a `click` when it did not move), so
 a run that stops mid-hold leaves no button down in the target app.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -31,8 +32,9 @@ class Gesture:
     ticks: int = 0  # scroll: + up, - down (wheel lines)
 
 
-def classify(rows, held: bool, button_threshold: float = 0.5, scroll_threshold: float = 0.5,
-             scroll_gain: float = 1.0) -> Gesture:
+def classify(
+    rows, held: bool, button_threshold: float = 0.5, scroll_threshold: float = 0.5, scroll_gain: float = 1.0
+) -> Gesture:
     """The gesture one step's rows perform, given whether left was held before."""
     x, y = rows[-1][0], rows[-1][1]
     left = [r[2] > button_threshold for r in rows]
@@ -103,7 +105,11 @@ class Lane:
             last = self.cursor
             if last is None or abs(last[0] - x) + abs(last[1] - y) >= MOVE_MIN_PX:
                 out.append(f"move {x} {y}")
-        self.cursor = (x, y)
+                # Only a sent move changes where the pointer really is; a
+                # dropped step must stay measured from the last one sent.
+                self.cursor = (x, y)
+        else:
+            self.cursor = (x, y)
         self.sent.extend(out)
         return out
 

@@ -5,39 +5,23 @@ closes. No model, no key, no network beyond 127.0.0.1; the task store is in
 memory and nothing is written outside --data-dir.
 
     python clients/scripts/fake_brain.py --data-dir .scratch/fake-brain
-
-Fleet tests add `--fleet-machine alpha` (the loopback client that needs no
-token) and FREEFALL_TEST_FLEET_TOKENS="beta=<hex>,..." (tokens of the other
-machines; only their sha256 is kept, as in the user config).
 """
 
 import argparse
 import asyncio
-import os
 import sys
 
 from websockets.asyncio.server import serve
 
-from freefall.config import Config, FleetConfig
-from freefall.server import Hub
-from freefall.server.auth import hash_token
-
-
-def fleet_config(machine: str) -> FleetConfig:
-    tokens = {}
-    for pair in filter(None, os.environ.get("FREEFALL_TEST_FLEET_TOKENS", "").split(",")):
-        name, _, token = pair.partition("=")
-        tokens[name] = hash_token(token)
-    return FleetConfig(machine=machine, tokens=tokens)
+from freefall.config import Config
+from freefall.server import Hub, take_owner_token
 
 
 async def main(args) -> None:
     cfg = Config(provider=args.provider, decider="fake", stt="fake:search", data_dir=args.data_dir)
-    if args.fleet_machine:
-        cfg.fleet = fleet_config(args.fleet_machine)
-    hub = Hub(cfg)
-    async with serve(hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None],
-                     process_request=hub.auth.loopback) as server:
+    # FREEFALL_OWNER_TOKEN, as `serve` reads it: tests of the owner proof set it.
+    hub = Hub(cfg, owner_token=take_owner_token())
+    async with serve(hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None]) as server:
         port = server.sockets[0].getsockname()[1]
         print(f"PORT {port}", flush=True)
         await asyncio.get_running_loop().run_in_executor(None, sys.stdin.read)
@@ -47,5 +31,4 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--provider", default="fake:demo")
     ap.add_argument("--data-dir", required=True)
-    ap.add_argument("--fleet-machine", help="fleet mode: the machine a loopback client may be without a token")
     asyncio.run(main(ap.parse_args()))

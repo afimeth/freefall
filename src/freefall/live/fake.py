@@ -10,6 +10,7 @@ must come from a real backend.
 Spec: `fake:fixture` (the FixtureApp request: search for Jev, then open the
 second result) or `fake:<anything>` with a script passed in code.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -27,6 +28,7 @@ FIXTURE_SCRIPT: list[list[tuple[str, dict]]] = [
 
 class FakeLiveBackend:
     max_fps = 1.0
+    burst_fps = 2.5
     audio_rate = 24_000
     prefers_crops = False
 

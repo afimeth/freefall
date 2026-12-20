@@ -5,15 +5,13 @@ import asyncio
 import json
 import socket
 import statistics
+import sys
 import time
 from contextlib import asynccontextmanager
 from io import BytesIO
-from tempfile import TemporaryDirectory
 
 import pytest
 from PIL import Image
-from websockets.asyncio.client import unix_connect
-from websockets.asyncio.server import unix_serve
 
 from freefall import instant
 from freefall.commands import Command, Rejected, parse_line
@@ -21,6 +19,8 @@ from freefall.config import Config
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
 from freefall.server.session import HEADER
+from brain_host import as_brain_host
+from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
 
 # ------------------------------------------------------------------ grammar
@@ -33,26 +33,55 @@ from freefall.server.session import HEADER
         ("scroll down a bit", "scroll", dict(dy=120)),
         ("scroll up a lot", "scroll", dict(dy=-960)),
         ("please scroll down.", "scroll", dict(dy=360)),
+        ("Scroll down a full page", "scroll", dict(pages=1.0, dy=0)),
+        ("scroll down a page", "scroll", dict(pages=1.0)),
+        ("scroll up one whole screen", "scroll", dict(pages=-1.0)),
+        ("scroll down 2 pages", "scroll", dict(pages=2.0)),
+        ("scroll down three pages", "scroll", dict(pages=3.0)),
+        ("scroll up half a page", "scroll", dict(pages=-0.5)),
+        ("page down", "scroll", dict(pages=1.0)),
+        ("Page up.", "scroll", dict(pages=-1.0)),
+        ("Another page, please", "scroll", dict(pages=1.0)),
+        ("one more page", "scroll", dict(pages=1.0)),
         ("next tab", "press", dict(keys=("control", "tab"))),
         ("go to the previous tab", "press", dict(keys=("control", "shift", "tab"))),
         ("zoom in", "press", dict(keys=("cmd", "="))),
         ("zoom out", "press", dict(keys=("cmd", "-"))),
         ("press cmd+t", "press", dict(keys=("cmd", "t"))),
+        # Any whitespace after the verb, not just a literal space (#422):
+        # pasted text with a tab or nonbreaking space is still this command.
+        ("press\tcmd+t", "press", dict(keys=("cmd", "t"))),
+        ("press\u00a0cmd+t", "press", dict(keys=("cmd", "t"))),
         ("press command shift t", "press", dict(keys=("cmd", "shift", "t"))),
         ("press return", "press", dict(keys=("return",))),
         ("click", "click", dict(count=1, button="left")),
         ("double click", "click", dict(count=2)),
+        ("double\tclick", "click", dict(count=2)),
         ("right-click here", "click", dict(button="right")),
+        ("right\u00a0click", "click", dict(button="right")),
+        # A run of whitespace between the modifier and "click" is still that
+        # click (#422): pasted text often carries tabs, double spaces or
+        # nonbreaking spaces, and none of them may downgrade the action.
+        ("double  click", "click", dict(count=2)),
+        ("right  click", "click", dict(button="right")),
+        ("double\u00a0\u00a0click", "click", dict(count=2)),
+        ("right \t click", "click", dict(button="right")),
+        ("double \u00a0 click", "click", dict(count=2)),
+        ("right\u2003click", "click", dict(button="right")),
         ("type hello world", "type", dict(text="hello world")),
         ('type "see you at 5, ok"', "type", dict(text="see you at 5, ok")),
+        ("type\thello", "type", dict(text="hello")),
+        ("type\u00a0hello", "type", dict(text="hello")),
         ("open Safari", "open", dict(text="Safari")),
+        ("open\tSafari", "open", dict(text="Safari")),
+        ("open\u00a0Safari", "open", dict(text="Safari")),
         ("open the Downloads folder", "open", dict(text="Downloads")),
         ("open System Settings", "open", dict(text="System Settings")),
         ("open ~/Projects", "open", dict(text="~/Projects")),
     ],
 )
 def test_grammar_matches(text, kind, extra):
-    m = instant.match(text)
+    m = instant.match(text, platform="macos")  # cmd zoom; ctrl off macOS (test_platform.py)
     assert m is not None and m.kind == kind
     for k, v in extra.items():
         assert getattr(m, k) == v
@@ -63,7 +92,6 @@ def test_grammar_matches(text, kind, extra):
     [
         "find the cheapest flight to Lisbon",
         "open settings and turn on dark mode",
-        "open a new tab",
         "open the file in Preview",
         "type a reply to Anna",
         "type thanks, see you then",
@@ -83,6 +111,31 @@ def test_everything_else_goes_to_the_model(text):
     assert instant.match(text) is None
 
 
+@pytest.mark.parametrize("gap", [" \t\u00a0", " " * 600], ids=["mixed", "padded"])
+def test_strip_only_the_separators_of_trailing_words(gap):
+    assert instant.match(f"open my Rain  Notes{gap}APP,{gap}Please.!") == instant.Intent("open", text="Rain  Notes")
+    assert instant.match(f"open the Downloads{gap}folder{gap}application") == instant.Intent("open", text="Downloads")
+    assert instant.match(f"press the ctrl+t{gap}keys{gap}please") == instant.Intent("press", keys=("control", "t"))
+    assert instant.match(f'type "hello  there"{gap}please') == instant.Intent("type", text="hello  there")
+    assert instant.match(f"scroll down,,{gap}please!") is None
+
+
+def test_padded_requests_match_or_fall_through_promptly():
+    # Pasted columns can contain long runs of spaces. As in the safety
+    # timing test, take the best of three to tolerate a busy runner.
+    gap = " " * 1900
+    elapsed = []
+    for _ in range(3):
+        start = time.perf_counter()
+        assert instant.match(f'type "A{gap}B"') == instant.Intent("type", text=f"A{gap}B")
+        assert instant.match(f"press ctrl{gap}t") == instant.Intent("press", keys=("control", "t"))
+        assert instant.match(f"open Downloads{gap}folder") == instant.Intent("open", text="Downloads")
+        assert instant.match(f"open Notes{gap}and type hello") is None
+        assert instant.match(f"scroll down,{gap}please continue") is None
+        elapsed.append(time.perf_counter() - start)
+    assert min(elapsed) < 0.05, elapsed
+
+
 def test_again_and_a_little_more_only_within_15_s_of_a_scroll():
     last = (100.0, 0, 360)
     again = instant.match("again", last_scroll=last, now=114.9)
@@ -97,12 +150,43 @@ def test_again_and_a_little_more_only_within_15_s_of_a_scroll():
     assert instant.plan(instant.match("a bit more", last_scroll=(0, 0, -40), now=1), 10, 10) == ["scroll 5 5 0 -40"]
 
 
+def test_a_page_is_most_of_the_frame_height_and_another_page_repeats_it():
+    """Demo parity: "Scroll down a full page" then "Another page, please" run
+    with no model call, so they fit a 3 to 4 second budget."""
+    page = instant.match("Scroll down a full page")
+    assert instant.plan(page, 1280, 800) == ["scroll 640 400 0 680"]  # 85% of 800
+    assert instant.plan(instant.match("scroll up 2 pages"), 1280, 800) == ["scroll 640 400 0 -1360"]
+    assert instant.plan(instant.match("scroll down half a page"), 1280, 800, (10, 20)) == ["scroll 10 20 0 340"]
+    # Within 15 s of a scroll, "another page" repeats that scroll, direction included.
+    up = instant.match("Another page, please", last_scroll=(100.0, 0, -680), now=105.0)
+    assert up.kind == "repeat" and instant.plan(up, 1280, 800) == ["scroll 640 400 0 -680"]
+    # Later than that, or with no scroll before, it is one page down.
+    late = instant.match("another page", last_scroll=(100.0, 0, -680), now=130.0)
+    assert late.kind == "scroll" and late.pages == 1.0
+    assert instant.match("another one", last_scroll=(100.0, 0, 680), now=101.0).kind == "repeat"
+    # Not page scrolls: these still go to the model.
+    for text in (
+        "another",
+        "another one",
+        "scroll down 40 pages",
+        "scroll down a page and click the link",
+        "go to the next page of results",
+        "another tab",
+    ):
+        assert instant.match(text) is None, text
+
+
 def test_plan_lines_parse_and_pass_through_the_gate():
     lines = []
     for text in ["scroll down", "next tab", "zoom in", "press cmd+t", "type hi", "open Safari"]:
-        lines += instant.plan(instant.match(text), 640, 400)
+        lines += instant.plan(instant.match(text, platform="macos"), 640, 400)
     assert lines == [
-        "scroll 320 200 0 360", "press control+tab", "press cmd+=", "press cmd+t", 'type "hi"', 'open "Safari"',
+        "scroll 320 200 0 360",
+        "press control+tab",
+        "press cmd+=",
+        "press cmd+t",
+        'type "hi"',
+        'open "Safari"',
     ]
     for line in lines:
         assert isinstance(parse_line(line, width=640, height=400), Command)
@@ -119,18 +203,22 @@ def test_plan_lines_parse_and_pass_through_the_gate():
     assert instant.plan(instant.match("scroll up"), 640, 400, (5, 6)) == ["scroll 5 6 0 -360"]
 
 
-def test_open_is_a_gated_command():
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_open_is_a_gated_command(monkeypatch, platform):
+    # The client's own platform, with its brain on the same machine.
+    as_brain_host(monkeypatch, platform)
+    gate = SafetyGate(platform=platform)
     cmd = parse_line('open "Safari"')
     assert isinstance(cmd, Command) and cmd.verb == "open" and cmd.args["text"] == "Safari"
     assert isinstance(parse_line('open ""'), Rejected)
-    assert SafetyGate().needs_risk_check(cmd)
+    assert gate.needs_risk_check(cmd)
     # Scrolls and the tab and zoom combos are navigation: no risk call.
     for text in ["scroll down", "next tab", "previous tab", "zoom in", "zoom out"]:
-        line = instant.plan(instant.match(text), 640, 400)[0]
-        assert not SafetyGate().needs_risk_check(parse_line(line, width=640, height=400)), line
+        line = instant.plan(instant.match(text, platform=platform), 640, 400)[0]
+        assert not gate.needs_risk_check(parse_line(line, width=640, height=400)), line
     # Dangerous text typed instantly is still denied by the gate's rules.
-    deny = asyncio.run(SafetyGate().check(parse_line(instant.plan(instant.match('type "sudo rm -rf /"'), 10, 10)[0])))
-    assert deny.action == "deny"
+    typed = instant.plan(instant.match('type "sudo rm -rf /"', platform=platform), 10, 10)[0]
+    assert asyncio.run(gate.check(parse_line(typed))).action == "deny"
 
 
 def test_pointer_maps_through_region_or_display():
@@ -148,10 +236,10 @@ def test_pointer_maps_through_region_or_display():
 
 
 # ------------------------------------------------------------- session wire
-def frame(seq=17):
+def frame(seq=17, color="white", ts=0.5):
     buf = BytesIO()
-    Image.new("RGB", (128, 96), "white").save(buf, "JPEG")
-    return HEADER.pack(1, 0.5, seq) + buf.getvalue()
+    Image.new("RGB", (128, 96), color).save(buf, "JPEG")
+    return HEADER.pack(1, ts, seq) + buf.getvalue()
 
 
 async def send(ws, kind, **data):
@@ -168,22 +256,39 @@ async def until(ws, kind, **fields):
 
 
 class NoNetwork:
-    """Fails and counts any attempt to reach the network (unix sockets pass)."""
+    """Fails and counts any attempt to reach the network (unix sockets pass).
+
+    On Windows only, a connection to a socket this process listens on passes
+    too: it never leaves the process, asyncio builds its self-pipe that way
+    there, and the test server listens on loopback TCP (ws_test_server).
+    The Windows proactor connects with ConnectEx, not socket.connect, so there
+    an asyncio connection to an IP literal is not seen by this guard."""
 
     def __init__(self, monkeypatch):
         self.calls = []
         real_connect = socket.socket.connect
         real_connect_ex = socket.socket.connect_ex
+        real_listen = socket.socket.listen
+        listening = set()
         me = self
 
-        def connect(sock, address):
+        def listen(sock, *args):
+            result = real_listen(sock, *args)
             if sock.family in (socket.AF_INET, socket.AF_INET6):
+                listening.add(sock.getsockname()[:2])
+            return result
+
+        def leaves_process(sock, address):
+            return sock.family in (socket.AF_INET, socket.AF_INET6) and tuple(address[:2]) not in listening
+
+        def connect(sock, address):
+            if leaves_process(sock, address):
                 me.calls.append(("connect", address))
                 raise AssertionError(f"network call to {address}")
             return real_connect(sock, address)
 
         def connect_ex(sock, address):
-            if sock.family in (socket.AF_INET, socket.AF_INET6):
+            if leaves_process(sock, address):
                 me.calls.append(("connect_ex", address))
                 raise AssertionError(f"network call to {address}")
             return real_connect_ex(sock, address)
@@ -196,6 +301,8 @@ class NoNetwork:
             me.calls.append(("model", args[:1]))
             raise AssertionError("a model was built")
 
+        if sys.platform == "win32":
+            monkeypatch.setattr(socket.socket, "listen", listen)
         monkeypatch.setattr(socket.socket, "connect", connect)
         monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
         monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
@@ -207,12 +314,16 @@ async def client(mode="dry-run", **cfg):
     # A real provider and decider spec with no key set: instant commands must
     # not need either.
     config = Config(**{"provider": "openai:gpt-6-luna", "decider": "openai:gpt-6-luna", "stt": "fake:search", **cfg})
-    hub = Hub(config)
-    with TemporaryDirectory(dir="/tmp") as tmp:
-        path = tmp + "/ws"
-        async with unix_serve(hub.websocket, path), unix_connect(path, uri="ws://localhost/v1/session") as ws:
+    hub = Hub(config, owner_token=APP_OWNER_TOKEN)  # the app that started the brain
+    with socket_dir() as tmp:
+        async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await send(
-                ws, "session.create", mode=mode, modes=["dry-run", "background", "drive"], drive_consent=True,
+                ws,
+                "session.create",
+                mode=mode,
+                modes=["dry-run", "background", "drive"],
+                drive_consent=True,
+                **owner_fields(),
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
             )
             await until(ws, "computer.label.updated", label="Listening")
@@ -223,11 +334,40 @@ async def client(mode="dry-run", **cfg):
             yield ws, s
 
 
+async def page_moved(ws, s, color):
+    """The client's next frame after an action: `color` differs from the last
+    frame's when the screen moved, and is the same picture when it did not."""
+    await asyncio.sleep(0.05)
+    seq = s.ring.seq + 1
+    await ws.send(frame(seq, color=color, ts=1.0 + seq))
+    await send(ws, "media.frame.meta", seq=seq, display=7)
+
+
 async def ack(ws, c, ok=True, error=None):
     r = dict(cmd_id=c["cmd_id"], at=1, ok=ok)
     if error:
         r["error"] = error
     await send(ws, "computer.command.results", results=[r])
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_no_network_passes_only_this_process_listeners_and_only_on_windows(monkeypatch, platform):
+    monkeypatch.setattr(sys, "platform", platform)
+    net = NoNetwork(monkeypatch)
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        own = server.getsockname()
+        blocked = [("127.0.0.1", 9), ("127.0.0.2", own[1])]  # a local model server; same port, other host
+        if platform == "win32":
+            with socket.socket() as inside:
+                inside.connect(own)
+        else:
+            blocked.insert(0, own)  # macOS and Linux stay as strict as before
+        for address in blocked:
+            with socket.socket() as outside, pytest.raises(AssertionError, match="network call"):
+                outside.connect(address)
+    assert net.calls == [("connect", a) for a in blocked]
 
 
 def test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network(monkeypatch):
@@ -240,7 +380,7 @@ def test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network(monk
 
     async def run():
         async with client("dry-run") as (ws, s):
-            for i in range(7):
+            for _ in range(7):
                 t0 = time.perf_counter()
                 await send(ws, "input.text.append", text="scroll down")
                 c = (await until(ws, "computer.commands"))["cmds"][0]
@@ -254,9 +394,11 @@ def test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network(monk
                 await asyncio.wait_for(s.job, 1)
 
     asyncio.run(run())
-    print(f"\ninstant scroll: text->posted median {statistics.median(to_command):.1f} ms "
-          f"(max {max(to_command):.1f}), text->acknowledged median {statistics.median(to_ack):.1f} ms "
-          f"(max {max(to_ack):.1f}), network calls {len(net.calls)}")
+    print(
+        f"\ninstant scroll: text->posted median {statistics.median(to_command):.1f} ms "
+        f"(max {max(to_command):.1f}), text->acknowledged median {statistics.median(to_ack):.1f} ms "
+        f"(max {max(to_ack):.1f}), network calls {len(net.calls)}"
+    )
     assert net.calls == []
     assert statistics.median(to_command) < 50
     assert statistics.median(to_ack) < 50
@@ -288,6 +430,59 @@ def test_instant_runs_through_gate_and_mode(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_scroll_down_is_done_only_when_the_screen_moves(monkeypatch, mode):
+    """Public benchmark: "scroll down" was reported done while the page stayed
+    still. The client accepting the scroll is not enough: the next frames must
+    show a change, else the task stops and says nothing moved."""
+    NoNetwork(monkeypatch)
+
+    async def scroll(ws, s, then_frame):
+        await send(ws, "input.text.append", text="scroll down")
+        c = (await until(ws, "computer.commands"))["cmds"][0]
+        assert c["line"] == "scroll 64 48 0 360"
+        await ack(ws, c)
+        if then_frame is not None:
+            await page_moved(ws, s, then_frame)
+
+    async def run():
+        async with client(mode) as (ws, s):
+            s.cfg.app_response_timeout_s = 0.3
+            # The page moved: a changed frame after the scroll.
+            await scroll(ws, s, "gray")
+            await until(ws, "task.updated", title="scroll down", state="done")
+            await asyncio.wait_for(s.job, 2)
+            # The page stayed still: the next frame is the same picture.
+            await scroll(ws, s, "gray")
+            err = await until(ws, "error", code="instant")
+            assert "nothing on screen moved" in err["message"]
+            await asyncio.wait_for(s.job, 2)
+            assert s.stopped
+            # No new frame at all: it cannot say it scrolled either.
+            s.stopped.clear()
+            await scroll(ws, s, None)
+            err = await until(ws, "error", code="instant")
+            assert "no new screen frame" in err["message"]
+            await asyncio.wait_for(s.job, 2)
+            assert s.stopped
+
+    asyncio.run(run())
+
+
+def test_dry_run_scroll_does_not_wait_for_the_screen(monkeypatch):
+    NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("dry-run") as (ws, s):
+            await send(ws, "input.text.append", text="scroll down")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", title="scroll down", state="done")
+            await asyncio.wait_for(s.job, 1)
+            assert not s.stopped
+
+    asyncio.run(run())
+
+
 def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
     NoNetwork(monkeypatch)
 
@@ -297,13 +492,16 @@ def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "scroll 20 20 0 240" and c["mode"] == "drive"
             await ack(ws, c)
+            await page_moved(ws, s, "gray")
             await asyncio.wait_for(s.job, 1)
             # No pointer with this request (typed): the frame centre.
             await send(ws, "input.text.append", text="a little more")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "scroll 64 48 0 120"
             await ack(ws, c)
+            await page_moved(ws, s, "silver")
             await asyncio.wait_for(s.job, 1)
+            assert not s.stopped
             # A typed "click" has no pointer: nothing is clicked.
             await send(ws, "input.text.append", text="click")
             assert "pointer" in (await until(ws, "error", code="instant"))["message"]
@@ -333,7 +531,7 @@ def test_spoken_click_lands_at_the_pointer_from_push_to_talk(monkeypatch):
 
     async def run():
         async with client("dry-run", stt="fake:click") as (ws, s):
-            await ws.send(HEADER.pack(2, 0, 1) + bytes(4800))
+            await ws.send(HEADER.pack(2, 0, 1) + b"\x00\x10\x00\xf0" * 1200)  # a square wave, not silence
             await send(ws, "input.audio.end", pointer=dict(x=132, y=74))
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "click 64 48" and c["mode"] == "dry-run"
@@ -358,6 +556,9 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
         return Planner()
 
     monkeypatch.setattr("freefall.server.session.get_provider", provider)
+    monkeypatch.setenv(
+        "OPENAI_API_KEY", "test-key"
+    )  # stand-in planner: no real key, but a task's start checks that one is set (missing_key)
 
     async def run():
         async with client("dry-run", decider="fake") as (ws, s):
@@ -373,3 +574,38 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
 
     asyncio.run(run())
     assert built == ["openai:gpt-6-luna", "openai:gpt-6-luna"]
+
+
+@pytest.mark.parametrize(
+    "request_text, expected_line, refusal, expected_err",
+    [
+        ("open Nonexistent App", 'open "Nonexistent"', "open_not_found", "no app or folder"),
+        ("open example.com", 'open "https://example.com"', "open_not_found", "no app or folder"),
+        # Public #923 with the lead's rule: an app name with a spoken full
+        # stop stays an app, and a host keeps its https link.
+        ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
+        ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
+        ("open YouTube", 'open "YouTube"', "off_target_app", "only acts in its target app"),
+    ],
+)
+def test_open_refusals_stay_instant_and_never_call_planner(
+    monkeypatch, request_text, expected_line, refusal, expected_err
+):
+    as_brain_host(monkeypatch, "macos")
+    net = NoNetwork(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    async def run():
+        async with client("background", decider="fake") as (ws, s):
+            await send(ws, "input.text.append", text=request_text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == expected_line
+            await ack(ws, c, ok=False, error=refusal)
+            err = await until(ws, "error", code="instant")
+            assert expected_err in err["message"]
+            await until(ws, "computer.label.updated", label="Listening")
+            await asyncio.wait_for(s.job, 3)
+            assert s.stopped
+
+    asyncio.run(run())
+    assert net.calls == []

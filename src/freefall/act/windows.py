@@ -3,6 +3,7 @@
 Every event carries OUR_TAG in dwExtraInfo so the low-level input hook can
 tell agent input from real user input, like kCGEventSourceUserData on macOS.
 """
+
 from __future__ import annotations
 
 import ctypes
@@ -105,6 +106,11 @@ def normalize_absolute(x: float, y: float, left: int, top: int, width: int, heig
     return axis(x, left, width), axis(y, top, height)
 
 
+# Pause between typed characters, each in its own SendInput call. The value the
+# Windows client measured exact in 30 of 30 runs on Windows 11 Notepad
+# (clients/windows/src/keys.rs TYPE_GAP_MS, public #939).
+TYPE_GAP_S = 0.015
+
 # Canonical key names from act/keys.py -> Windows virtual-key codes.
 VK_NAMES: dict[str, int] = {}
 for _ch in "abcdefghijklmnopqrstuvwxyz":
@@ -113,17 +119,58 @@ for _ch in "0123456789":
     VK_NAMES[_ch] = ord(_ch)
 VK_NAMES.update(
     {
-        "=": 0xBB, "+": 0xBB, "-": 0xBD, "[": 0xDB, "]": 0xDD, "'": 0xDE, ";": 0xBA,
-        "\\": 0xDC, ",": 0xBC, "/": 0xBF, ".": 0xBE, "`": 0xC0,
-        "return": 0x0D, "tab": 0x09, "space": 0x20, "delete": 0x08, "escape": 0x1B,
-        "forwarddelete": 0x2E, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
-        "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "help": 0x2F, "capslock": 0x14,
-        "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74, "f6": 0x75,
-        "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
-        "volumeup": 0xAF, "volumedown": 0xAE, "mute": 0xAD,
+        "=": 0xBB,
+        "+": 0xBB,
+        "-": 0xBD,
+        "[": 0xDB,
+        "]": 0xDD,
+        "'": 0xDE,
+        ";": 0xBA,
+        "\\": 0xDC,
+        ",": 0xBC,
+        "/": 0xBF,
+        ".": 0xBE,
+        "`": 0xC0,
+        "return": 0x0D,
+        "tab": 0x09,
+        "space": 0x20,
+        "delete": 0x08,
+        "escape": 0x1B,
+        "forwarddelete": 0x2E,
+        "home": 0x24,
+        "end": 0x23,
+        "pageup": 0x21,
+        "pagedown": 0x22,
+        "left": 0x25,
+        "up": 0x26,
+        "right": 0x27,
+        "down": 0x28,
+        "help": 0x2F,
+        "capslock": 0x14,
+        "f1": 0x70,
+        "f2": 0x71,
+        "f3": 0x72,
+        "f4": 0x73,
+        "f5": 0x74,
+        "f6": 0x75,
+        "f7": 0x76,
+        "f8": 0x77,
+        "f9": 0x78,
+        "f10": 0x79,
+        "f11": 0x7A,
+        "f12": 0x7B,
+        "volumeup": 0xAF,
+        "volumedown": 0xAE,
+        "mute": 0xAD,
         # Meta/Super is called cmd in the shared grammar; option is Alt.
-        "cmd": 0x5B, "shift": 0xA0, "option": 0xA4, "control": 0xA2,
-        "rightcmd": 0x5C, "rightshift": 0xA1, "rightoption": 0xA5, "rightcontrol": 0xA3,
+        "cmd": 0x5B,
+        "shift": 0xA0,
+        "option": 0xA4,
+        "control": 0xA2,
+        "rightcmd": 0x5C,
+        "rightshift": 0xA1,
+        "rightoption": 0xA5,
+        "rightcontrol": 0xA3,
     }
 )
 
@@ -137,6 +184,10 @@ BUTTON_UP = {"left": MOUSEEVENTF_LEFTUP, "right": MOUSEEVENTF_RIGHTUP, "middle":
 
 class WindowsBackend:
     name = "sendinput"
+    # The longest `type` line it takes: one character per TYPE_GAP_S makes
+    # 1,000 characters about 15 s, the Windows client's limit
+    # (server/dispatch.py WINDOWS_DRIVE_TYPE_CHARS). Executor refuses longer.
+    max_type_chars = 1_000
 
     def __init__(self) -> None:
         ensure_dpi_aware()
@@ -212,14 +263,29 @@ class WindowsBackend:
             self._dispatch(self._vk_inputs(vk, up=e.kind == "key_up"))
             return
         if e.kind == "unicode":
-            units = (e.text or "").encode("utf-16-le")
-            inputs = []
-            for i in range(0, len(units), 2):
-                code_unit = units[i] | (units[i + 1] << 8)
-                inputs.append(_key_input(scan=code_unit, flags=KEYEVENTF_UNICODE))
-                inputs.append(_key_input(scan=code_unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
-            self._dispatch(inputs)
-            if inputs:
+            # Line breaks and tabs go as VK_RETURN / VK_TAB: most Windows controls
+            # ignore a KEYEVENTF_UNICODE LF or TAB. Everything else is UTF-16 units.
+            # One character per SendInput call, TYPE_GAP_S apart (public #1260, as
+            # the Windows client since public #939): one burst of KEYEVENTF_UNICODE
+            # records dropped and repeated characters in Windows 11 Notepad while
+            # SendInput accepted every record. A surrogate pair stays in one call.
+            text = (e.text or "").replace("\r\n", "\n")
+            for n, ch in enumerate(text):
+                if n:
+                    time.sleep(TYPE_GAP_S)
+                inputs = []
+                vk = VK_NAMES["return"] if ch in ("\n", "\r") else VK_NAMES["tab"] if ch == "\t" else None
+                if vk is not None:
+                    inputs.extend(self._vk_inputs(vk, up=False))
+                    inputs.extend(self._vk_inputs(vk, up=True))
+                else:
+                    units = ch.encode("utf-16-le")
+                    for i in range(0, len(units), 2):
+                        code_unit = units[i] | (units[i + 1] << 8)
+                        inputs.append(_key_input(scan=code_unit, flags=KEYEVENTF_UNICODE))
+                        inputs.append(_key_input(scan=code_unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+                self._dispatch(inputs)
+            if text:
                 time.sleep(0.004)
             return
         raise ValueError(f"unknown event kind {e.kind}")

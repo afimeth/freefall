@@ -42,6 +42,38 @@ import Testing
         #expect(LiveProviders.forApp("gemini-live:gemini-4-live") == "gemini-live:gemini-4-live")
     }
 
+    @Test func defaultIsGeminiLive1AndDuplexIsAChoice() {
+        #expect(LiveProviders.appDefault == "gemini-live:gemini-live-1")
+        #expect(LiveProviders.forApp("gemini-duplex:gemini-live-duplex-1") == "gemini-duplex:gemini-live-duplex-1")
+        // The full-duplex model goes to Google like the other Gemini Live models.
+        #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: "gemini-duplex:gemini-live-duplex-1", openAIKey: false)
+            == ["Anthropic", "Google"])
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "gemini-duplex:gemini-live-duplex-1")
+            == ["GEMINI_API_KEY", "OPENAI_API_KEY"])
+    }
+
+    @Test func readsTheSpeechModelTool() {
+        let s = LocalSpeechModel.status(line: "whisper:turbo missing")
+        #expect(s?.id == "whisper:turbo" && s?.state == .missing)
+        #expect(LocalSpeechModel.status(line: "other:model ready") == nil && LocalSpeechModel.status(line: "unavailable") == nil)
+        #expect(LocalSpeechModel.named("") == nil && LocalSpeechModel.named("canary:180m-flash") != nil)
+        #expect(SpeechModelState(line: "runtime") == nil && LocalSpeechModel.status(line: "needs-runtime") == nil)
+        #expect(SpeechModelState(line: "progress 0.42") == .downloading(0.42))
+        #expect(SpeechModelState(line: "ready") == .ready && SpeechModelState(line: "missing") == .missing)
+        #expect(SpeechModelState(line: "error Download failed. Try again.") == .failed("Download failed. Try again."))
+        #expect(SpeechModelState(line: "Traceback") == nil && SpeechModelState(line: "progress x") == nil)
+    }
+
+    @Test func aFailedSpeechModelRemovalShowsTheToolsReason() {
+        #expect(SpeechModelState.removalError(succeeded: true, output: ["missing"]) == nil)
+        let why = "Cannot remove the speech model: Permission denied"
+        #expect(SpeechModelState.removalError(succeeded: false, output: ["error " + why]) == why)
+        #expect(SpeechModelState.removalError(succeeded: false, output: ["Traceback", "error " + why, "noise"]) == why)
+        // An older brain, or a crash, prints no reason: still say it failed.
+        #expect(SpeechModelState.removalError(succeeded: false, output: []) == "The speech model could not be removed.")
+        #expect(SpeechModelState.removalError(succeeded: false, output: ["error"]) == "The speech model could not be removed.")
+    }
+
     @Test func sessionCreateAdvertisesLiveCapabilities() throws {
         let c = SessionCreate(displays: [], mode: .background, inputBackend: "pid-events")
         #expect(c.capabilities == ["ax.query", "ax.elements", "live", "voice.out"])
@@ -53,5 +85,16 @@ import Testing
         let back = try MediaFrame.decode(m.encoded())
         #expect(back.kind == .voice && back.payload == pcm && back.seq == 7)
         #expect(m.encoded().first == 0x03)
+    }
+
+    /// Spoken replies are opt-in: live.start asks for the model's voice only
+    /// when the client says so; without it the brain sends no voice.
+    @Test func liveStartAsksForVoiceOnlyWhenTold() throws {
+        func wire(_ s: LiveStart) throws -> String {
+            try Envelope(type: EventType.liveStart, ts: 1, data: try JSONValue.from(s)).encoded()
+        }
+        #expect(try !wire(LiveStart()).contains("speak"))
+        #expect(try wire(LiveStart(provider: "gemini-live", speak: true)).contains(#""speak":true"#))
+        #expect(try wire(LiveStart(speak: false)).contains(#""speak":false"#))
     }
 }

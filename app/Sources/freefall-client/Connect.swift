@@ -31,19 +31,20 @@ enum Connect {
         cfg.capture.cropToTarget = !args.flags.contains("full-display")
         cfg.captureEnabled = !args.flags.contains("no-capture")
         if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
-        cfg.flyBeforeActing = args.flags.contains("overlay")
+        cfg.flyToTargets = args.flags.contains("overlay")
         if let i = args.options["interrupt-on-input"] { cfg.interruptOnUserInput = (i == "yes") }
         if let t = args.options["pointer-tolerance"] {
             guard let tol = PointerTolerance(rawValue: t) else { fail("--pointer-tolerance takes sensitive, standard or assistive") }
             cfg.pointerTolerance = tol
         }
         cfg.speakLive = args.flags.contains("speak")
+        cfg.sendsMicrophone = false  // this client never opens the microphone (public #1182)
         // --tts system|openai|off: speak `say` lines (off by default here).
         switch args.options["tts"] {
         case nil, "off": break
-        case "system": cfg.speech = SpeechSettings(engine: .system)
+        case "system": cfg.speech = SpeechSettings(enabled: true, engine: .system)
         case "openai":
-            cfg.speech = SpeechSettings(engine: .openai)
+            cfg.speech = SpeechSettings(enabled: true, engine: .openai)
             cfg.speechKey = { ProcessInfo.processInfo.environment["OPENAI_API_KEY"] }
         case let t?: fail("unknown --tts '\(t)' (system|openai|off)")
         }
@@ -63,13 +64,14 @@ enum Connect {
                 : "capture: Private mode, only \(args.app ?? "?")'s windows")
         }
         s.events.connected = { c in
-            log("session.created \(c.session) brain=\(c.brain ?? "?") provider=\(c.provider ?? "?") decider=\(c.decider ?? "?")")
+            log("session.created \(c.session) brain=\(c.brain ?? "?") provider=\(c.provider ?? "?") decider=\(c.decider ?? "?") stt=\(c.stt ?? "?")")
             if let text = args.options["text"] {
                 // Give capture a moment so the brain has a frame to plan on.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { log("input.text.append \"\(text)\""); s.sendText(text) }
             }
             if args.flags.contains("live") || args.options["live-provider"] != nil {
                 log("live.start \(args.options["live-provider"] ?? "(brain default)")")
+                log("live: this client sends no microphone audio, so Live sees the screen but does not hear you; to talk to Live, use Live in the app's popover")
                 s.startLive(provider: args.options["live-provider"])
             }
         }

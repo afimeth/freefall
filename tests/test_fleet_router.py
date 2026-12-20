@@ -56,7 +56,7 @@ class StubDecider:
 
 
 def config(**fleet):
-    return Config(provider="fake:demo", decider="fake", stt="fake:search", max_seconds=10,
+    return Config(provider="fake:demo", decider="fake", stt="fake:search", max_seconds=10, drive_allowed=True,
                   fleet=FleetConfig(machine="msi", **fleet))
 
 
