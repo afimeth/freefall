@@ -164,6 +164,8 @@ final class AppState: ObservableObject {
     @Published var tasks: [TaskRecord] = []
     @Published var draft = ""
     @Published var listening = false
+    let localSTT = LocalSTT()
+    var usingLocalSTT = false
     @Published var live = false
     @Published var liveDetail: String?
     @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
@@ -441,7 +443,7 @@ final class AppState: ObservableObject {
         s.events.task = { [weak self] t in self?.taskUpdated(t) }
         s.events.commandDone = { [weak self] c, out in self?.commandDone(c, out) }
         s.events.clock = { [weak self] c in self?.clock(c) }
-        s.events.log = { NSLog("Freefall: %@", $0) }
+        s.events.log = { ffLog("%@", $0) }
         status = .connecting
         session = s
         s.start()
@@ -559,32 +561,66 @@ final class AppState: ObservableObject {
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
     func startListening() {
+        ffLog("ptt down listening=%d live=%d disclosure=%d status=%@", listening, live, disclosureAccepted, "\(status)")
         session?.stopSpeaking()  // the talk shortcut silences Freefall at once
         guard !listening, !live else { return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
-        mic.onChunk = { [weak self] c in
-            guard let self else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
+        let local = !KeychainStore.has(account: "OPENAI_API_KEY")
+        usingLocalSTT = local
+        ffLog("stt local=%d speechAuth=%d mic=%d", local, LocalSTT.authorized, MicStreamer.permission.rawValue)
+        if local {
+            // No cloud STT key: transcribe on this Mac, send the text.
+            mic.onChunk = nil
+            let stt = localSTT
+            mic.onBuffer = { stt.append($0) }
+            stt.onPartial = { [weak self] t in DispatchQueue.main.async { self?.overlay.model.transcript(t) } }
+            do { try stt.start() } catch {
+                ffLog("local stt start failed: %@", "\(error)")
+                if !LocalSTT.authorized {
+                    Task { @MainActor in _ = await LocalSTT.requestAuthorization() }
+                }
+                overlay.model.showError("\(error)")
+                return
+            }
+        } else {
+            mic.onBuffer = nil
+            mic.onChunk = { [weak self] c in
+                guard let self else { return }
+                self.audioSeq &+= 1
+                self.session?.sendAudio(c, seq: self.audioSeq)
+            }
         }
         do {
             try mic.start()
+            ffLog("mic started")
             listening = true
             overlay.model.set(state: .listening)
         } catch {
+            ffLog("mic start failed: %@", "\(error)")
             overlay.model.showError("Microphone unavailable")
         }
     }
 
     func stopListening() {
+        ffLog("ptt up listening=%d live=%d", listening, live)
         guard listening, !live else { return }
         mic.stop()
+        mic.onBuffer = nil
         listening = false
-        session?.endAudio()
         overlay.model.set(state: .thinking)
+        if usingLocalSTT {
+            localSTT.finish { [weak self] text in
+                ffLog("local stt final %d chars", text.count)
+                guard let self else { return }
+                if text.isEmpty { self.overlay.model.showError("Didn't catch that"); return }
+                self.ask(text)
+            }
+        } else {
+            session?.endAudio()
+        }
     }
 
     // MARK: - Task bookkeeping
@@ -696,4 +732,16 @@ final class PermissionsModel: ObservableObject {
         }
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
     }
+}
+
+
+/// Push-to-talk trace in ~/Library/Logs/Freefall/app.log (debugging).
+func ffLog(_ format: String, _ args: CVarArg...) {
+    let line = String(format: format, arguments: args)
+    NSLog("Freefall: %@", line)
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Freefall/app.log")
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    guard let d = "\(stamp) \(line)\n".data(using: .utf8) else { return }
+    if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(d); try? h.close() }
+    else { try? d.write(to: url) }
 }

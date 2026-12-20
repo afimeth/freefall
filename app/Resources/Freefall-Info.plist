@@ -34,6 +34,8 @@
 	<string>NSApplication</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Freefall looks at your screen so it can see what you ask about and check its own work.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Freefall turns what you say into text on this Mac when you hold the talk key.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Freefall listens while you hold the talk key so you can ask for things with your voice.</string>
 	<key>NSAppleEventsUsageDescription</key>

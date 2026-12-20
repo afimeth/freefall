@@ -134,6 +134,8 @@ public final class MicStreamer {
     var chunker = PCMChunker()
     public var onChunk: ((Data) -> Void)?
     public var onLevel: ((Double) -> Void)?
+    /// Raw mic buffers (for on-device speech recognition).
+    public var onBuffer: ((AVAudioPCMBuffer) -> Void)?
     public private(set) var running = false
 
     public init() {}
@@ -160,6 +162,7 @@ public final class MicStreamer {
 
     /// Public so tests can feed generated buffers without a microphone.
     public func handle(_ buf: AVAudioPCMBuffer) {
+        onBuffer?(buf)
         if converter == nil { converter = PCMConverter(from: buf.format) }
         guard let samples = converter?.convert(buf), !samples.isEmpty else { return }
         onLevel?(AudioLevel.level(samples))
